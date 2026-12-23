@@ -43,6 +43,10 @@ const State = {
   colorMode: 'perspective',
   savedOnly: false,
   feedSavedOnly: false,
+  // A published synthesized report draws one marker in place of its members
+  // (plans/INSIGHT_CONTEXT.md §5). Off = every report keeps its own marker.
+  mergeSyntheses: true,
+  movementAvailable: false,   // the API serves front movement (toggle + legend appear with it)
 };
 
 /* Beneficiary colours reuse the diverging poles: a Ukrainian gain is blue, a Russian gain red,
@@ -55,6 +59,7 @@ const BENEFICIARY_COLORS = {ua: LEAN_UA, ru: LEAN_RU};
    the map and from the feed refer to the same story. */
 const SAVED_KEY = 'ukraine-aggregator:saved:v1';
 const PANELS_KEY = 'ukraine-aggregator:panels:v1';
+const MAP_PREFS_KEY = 'ukraine-aggregator:map:v1';
 
 const Saved = {
   ids: new Set(),
@@ -126,6 +131,11 @@ const EVENT_SHAPES = {
 };
 
 const shapeImageId = (type) => `shape-${type}`;
+
+/* Front-movement arrow (plans/FRONT_MOVEMENT.md), pointing north; the layer rotates it to the
+   direction of the advance. Same 64×64 box and SDF treatment as the event shapes. */
+const MOVE_ARROW = {path: 'M32 6 L56 34 L41 34 L41 58 L23 58 L23 34 L8 34 Z'};
+const MOVE_ARROW_IMAGE = 'move-arrow';
 
 /* SDF rasterisation, the tinysdf approach (Felzenszwalb/Huttenlocher EDT) inlined: the base style
    has no glyph server and the app ships no sprite assets. radius/cutoff follow the GL glyph
@@ -220,6 +230,9 @@ function installEventImages() {
         map.addImage(id, renderShapeSDF(ctx, spec), {sdf: true, pixelRatio: 2});
       }
     }
+    if (!map.hasImage(MOVE_ARROW_IMAGE)) {
+      map.addImage(MOVE_ARROW_IMAGE, renderShapeSDF(ctx, MOVE_ARROW), {sdf: true, pixelRatio: 2});
+    }
     return true;
   } catch (err) {
     console.error('marker shapes failed, falling back to circles:', err);
@@ -237,6 +250,21 @@ function shapeIconHTML(type) {
     : 'fill="currentColor"';
   return `<svg class="shape-icon" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
       <path d="${spec.path}" ${paint}/></svg>`;
+}
+
+/* Legend twin of a movement arrow, rotated a little so it reads as "an advance", not "north". */
+function moveArrowHTML(color) {
+  return `<svg class="shape-icon move-icon" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+      <path d="${MOVE_ARROW.path}" fill="${color}" stroke="#fff" stroke-width="4"
+        transform="rotate(-35 32 32)"/></svg>`;
+}
+
+/* Legend twin of a report marker: the ringed disc with a type shape inside. */
+function synthIconHTML() {
+  return `<svg class="shape-icon synth-icon" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+      <circle cx="32" cy="32" r="27" fill="#fff" stroke="${LEAN_MID}" stroke-width="6"/>
+      <path d="${EVENT_SHAPES.deep_strike.path}" fill="${LEAN_MID}"
+        transform="translate(16 16) scale(0.5)"/></svg>`;
 }
 
 /* ------------------------------------------------------------------ fetch helpers */
@@ -278,6 +306,10 @@ let map;
 /* Which unclustered-events layer is live: 'events-icons' (shapes), or 'events-circles' when
    sprite generation failed and the map fell back (plans/MAP_SYMBOLS.md §2.4). */
 let eventLayerId = 'events-icons';
+/* Report markers (plans/INSIGHT_CONTEXT.md §5) are features of the same 'events' source, told
+   apart by kind; individual markers are everything that is neither a cluster nor a report. */
+const INDIVIDUAL_MARKER_FILTER = ['all', ['!', ['has', 'cluster']], ['!=', ['get', 'kind'], 'synthesis']];
+const SYNTHESIS_FILTER = ['==', ['get', 'kind'], 'synthesis'];
 const PERSPECTIVE_ORDER = ['ukrainian', 'russian', 'western', 'neutral'];
 
 function baseStyle() {
@@ -376,7 +408,7 @@ function initMap() {
       eventLayerId = 'events-icons';
       map.addLayer({
         id: eventLayerId, type: 'symbol', source: 'events',
-        filter: ['!', ['has', 'cluster']],
+        filter: INDIVIDUAL_MARKER_FILTER,
         layout: {
           'icon-image': ['match', ['get', 'event_type'],
             ...Object.keys(EVENT_SHAPES).flatMap((t) => [t, shapeImageId(t)]),
@@ -398,13 +430,13 @@ function initMap() {
       });
       // Custom images do not survive a setStyle(); rebuild rather than lose the markers.
       map.on('styleimagemissing', (e) => {
-        if (e.id.startsWith('shape-')) installEventImages();
+        if (e.id.startsWith('shape-') || e.id === MOVE_ARROW_IMAGE) installEventImages();
       });
     } else {
       eventLayerId = 'events-circles';
       map.addLayer({
         id: eventLayerId, type: 'circle', source: 'events',
-        filter: ['!', ['has', 'cluster']],
+        filter: INDIVIDUAL_MARKER_FILTER,
         paint: {
           'circle-radius': ['interpolate', ['linear'], ['zoom'], 4, 5, 8, 8, 12, 11],
           'circle-color': pointColorExpression(),
@@ -417,6 +449,8 @@ function initMap() {
       });
       setStatus('marker shapes unavailable — showing circles', true);
     }
+    installSynthesisLayers();
+    installMovementLayers();
     map.addLayer({
       id: 'clusters', type: 'circle', source: 'events',
       filter: ['has', 'cluster'],
@@ -429,14 +463,34 @@ function initMap() {
       },
     });
 
-    map.on('click', eventLayerId, onEventClick);
+    // One map-level handler rather than one per layer: a report marker can sit on top of
+    // individual markers, and per-layer handlers would open two popups for one click.
+    map.on('click', (e) => {
+      const layers = markerLayers();
+      const features = layers.length ? map.queryRenderedFeatures(e.point, {layers}) : [];
+      if (features.length) {
+        hideClusterTooltip();
+        onEventClick({features});
+        return;
+      }
+      const arrows = map.getLayer('move-arrows')
+        ? map.queryRenderedFeatures(e.point, {layers: ['move-arrows']}) : [];
+      if (arrows.length) onMoveHover({features: arrows});
+      else hideClusterTooltip();
+    });
     map.on('click', 'clusters', onClusterClick);
-    for (const layer of [eventLayerId, 'clusters']) {
+    for (const layer of [...markerLayers(), 'clusters']) {
       map.on('mouseenter', layer, () => { map.getCanvas().style.cursor = 'pointer'; });
       map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = ''; });
     }
     map.on('mousemove', 'clusters', onClusterHover);
     map.on('mouseleave', 'clusters', hideClusterTooltip);
+    map.on('mousemove', 'synth-rings', onSynthHover);
+    map.on('mouseleave', 'synth-rings', hideClusterTooltip);
+    if (map.getLayer('move-arrows')) {
+      map.on('mousemove', 'move-arrows', onMoveHover);
+      map.on('mouseleave', 'move-arrows', hideClusterTooltip);
+    }
     map.on('moveend', () => refreshEvents());
 
     refreshFrontline();
@@ -456,6 +510,154 @@ function initMap() {
       if (!overlaysInstalled) setStatus('map layers failed to initialise', true);
     }
   }, 250);
+}
+
+/* A published report's marker: a white disc ringed in the lean colour, with the report's type
+   shape on top in the same colour. The disc is what says "merged report, not one source's"; it
+   grows with the number of sources, as a cluster grows with its count. Coloured by lean like a
+   cluster, because it aggregates several perspectives; yellow ring if the reader saved a member. */
+function installSynthesisLayers() {
+  const bonus = ['min', 6, ['*', 0.75, ['max', 0, ['-', ['coalesce', ['get', 'sources'], 3], 3]]]];
+  map.addLayer({
+    id: 'synth-rings', type: 'circle', source: 'events',
+    filter: SYNTHESIS_FILTER,
+    paint: {
+      'circle-radius': ['interpolate', ['linear'], ['zoom'],
+        4, ['+', 10, bonus], 8, ['+', 14, bonus], 12, ['+', 18, bonus]],
+      'circle-color': '#ffffff',
+      'circle-opacity': 0.95,
+      'circle-stroke-color': synthColorExpression(),
+      'circle-stroke-width': 3,
+    },
+    // Several reports can share one city-centre point: draw the biggest ring underneath so the
+    // smaller ones stay visible inside it.
+    layout: {'circle-sort-key': ['-', ['coalesce', ['get', 'sources'], 0]]},
+  });
+  if (eventLayerId !== 'events-icons') return;   // no sprites: the ringed disc alone
+  map.addLayer({
+    id: 'synth-icons', type: 'symbol', source: 'events',
+    filter: SYNTHESIS_FILTER,
+    layout: {
+      'icon-image': ['match', ['get', 'event_type'],
+        ...Object.keys(EVENT_SHAPES).flatMap((t) => [t, shapeImageId(t)]),
+        shapeImageId('other')],
+      'icon-size': ['interpolate', ['linear'], ['zoom'], 4, 0.4, 8, 0.55, 12, 0.7],
+      'icon-allow-overlap': true,
+      'icon-ignore-placement': true,
+      'symbol-sort-key': ['-', ['coalesce', ['get', 'sources'], 0]],
+    },
+    paint: {'icon-color': clusterColorExpression()},
+  });
+}
+
+/* Front movement over the last two weeks (plans/FRONT_MOVEMENT.md): one small arrow per sector
+   where DeepStateMap's line moved, pointing the way it moved — red for Russian advances, blue for
+   Ukrainian ones, faded when older than a week. Zoomed in, a dashed outline shows the ground. */
+function installMovementLayers() {
+  map.addSource('movement', {type: 'geojson', data: {type: 'FeatureCollection', features: []}});
+  const sideColor = ['match', ['get', 'side'], 'ru', LEAN_RU, 'ua', LEAN_UA, LEAN_MID];
+  const recentOpacity = (recent, old) => ['case', ['==', ['get', 'recent'], true], recent, old];
+  // Beneath the event markers: the arrows are context, the reports are the content.
+  map.addLayer({
+    id: 'move-outline', type: 'line', source: 'movement', minzoom: 8,
+    filter: ['==', ['get', 'kind'], 'outline'],
+    paint: {
+      'line-color': sideColor, 'line-width': 1.4, 'line-dasharray': [2, 1.5],
+      'line-opacity': recentOpacity(0.9, 0.45),
+    },
+  }, eventLayerId);
+  if (eventLayerId !== 'events-icons') return;   // no sprites: outlines only
+  map.addLayer({
+    id: 'move-arrows', type: 'symbol', source: 'movement',
+    filter: ['==', ['get', 'kind'], 'arrow'],
+    layout: {
+      'icon-image': MOVE_ARROW_IMAGE,
+      'icon-rotate': ['get', 'bearing'],
+      'icon-rotation-alignment': 'map',
+      'icon-size': ['interpolate', ['linear'], ['zoom'], 4, 0.42, 8, 0.55, 12, 0.7],
+      'icon-allow-overlap': true,
+      'icon-ignore-placement': true,
+    },
+    paint: {
+      'icon-color': sideColor,
+      'icon-halo-color': '#ffffff',
+      'icon-halo-width': 1.6,
+      'icon-opacity': recentOpacity(1, 0.45),
+    },
+  }, eventLayerId);
+}
+
+function applyMovement(movement) {
+  const source = map?.getSource('movement');
+  if (!source) return;
+  source.setData(movement || {type: 'FeatureCollection', features: []});
+  // Toggle and legend appear once the API serves movement at all; the label states the window.
+  const row = $('layer-movement-row');
+  if (row && movement) {
+    row.hidden = false;
+    const days = Math.round(movement.meta?.days || 14);
+    $('layer-movement-label').textContent = `Front movement (${days} days)`;
+    if (!State.movementAvailable) {
+      State.movementAvailable = true;
+      buildLegend();
+    }
+  }
+}
+
+const shortDay = (iso) => new Date(iso).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', timeZone: 'UTC'});
+
+function onMoveHover(e) {
+  const feature = e.features?.[0];
+  if (!feature) return;
+  const p = feature.properties;
+  const russian = p.side === 'ru';
+  const color = russian ? LEAN_RU : LEAN_UA;
+  const when = p.first_at.slice(0, 10) === p.last_at.slice(0, 10)
+    ? `changed on ${shortDay(p.last_at)} (previous map ${shortDay(p.since)})`
+    : `changed between ${shortDay(p.first_at)} and ${shortDay(p.last_at)} (${p.patches} map updates)`;
+  const iswDay = p.isw_valid_at ? shortDay(p.isw_valid_at) : '';
+  // The share is the part of this ground ISW shows the way the arrow says: Russian-held or
+  // advanced into for a red arrow, neither for a blue one.
+  const pct = p.isw_share == null ? '' : `${Math.round(p.isw_share * 100)}%`;
+  const shownAs = russian ? 'as Russian-held or advanced into' : 'as no longer Russian-held';
+  const isw = {
+    agrees: `ISW's map of ${iswDay} agrees (${pct} shown ${shownAs})`,
+    partly: `ISW's map of ${iswDay} partly agrees (${pct} shown ${shownAs})`,
+    differs: `ISW's map of ${iswDay} shows it differently (${pct} shown ${shownAs})`,
+    older: `ISW's latest map (${iswDay}) predates this change`,
+    none: 'no ISW map to compare',
+  }[p.isw] || '';
+  showMapTip(feature.geometry.coordinates, `<div class="cluster-tip">
+      <strong><span class="dot" style="background:${color}"></span>
+        ${russian ? 'Russian advance' : 'Ukrainian advance'}</strong>
+      <div class="verdict">${escapeHTML(String(p.area_km2))} km²${
+        p.near ? ` · near ${escapeHTML(p.near)}` : ''}</div>
+      <div>DeepStateMap: ${escapeHTML(when)}</div>
+      <div>${escapeHTML(isw)}</div>
+      <div class="hint">${p.recent ? 'within the last week' : 'more than a week ago — faded'}</div>
+    </div>`);
+}
+
+/* The build's degradation code, in words: which source is missing or how old it is. */
+function degradedText(meta) {
+  const code = String(meta.degraded || '');
+  const name = (p) => ({deepstate: 'DeepStateMap', isw: 'ISW'})[p] || p;
+  if (code.startsWith('single_upstream:')) return `only ${name(code.split(':')[1])} available`;
+  if (code.startsWith('stale_upstream:')) {
+    return code.split(':')[1].split(',').map((p) => {
+      const at = meta[`${p}_valid_at`];
+      return `${name(p)} map is from ${at ? shortDay(at) : 'an old date'}`;
+    }).join(', ');
+  }
+  return code;
+}
+
+function synthColorExpression() {
+  return ['case', ['==', ['get', 'saved'], true], SAVED_COLOR, clusterColorExpression()];
+}
+
+function markerLayers() {
+  return [eventLayerId, 'synth-rings', 'synth-icons'].filter((id) => map.getLayer(id));
 }
 
 function pointColorExpression() {
@@ -485,20 +687,57 @@ function pointColorBase() {
 /* The saved flag lives on the features rather than in a MapLibre filter, so it can be recomputed
    locally the instant the shortlist changes without refetching. */
 function decorateAndFilter(collection) {
+  const savedReports = new Set();
+  for (const f of collection.features || []) {
+    if (f.properties?.synth_id && f.properties.kind !== 'synthesis'
+        && Saved.has(f.properties.news_item_id)) savedReports.add(f.properties.synth_id);
+  }
   const features = (collection.features || []).map((feature) => {
     if (feature.properties?.cluster) return feature;
-    const saved = Saved.has(feature.properties.news_item_id);
+    const saved = feature.properties.kind === 'synthesis'
+      ? savedReports.has(feature.properties.synth_id)   // a saved member marks its report
+      : Saved.has(feature.properties.news_item_id);
     return {...feature, properties: {...feature.properties, saved}};
   });
+  // Merged view: a published report's marker stands in for its members, which the server tags
+  // with synth_id and always ships alongside it. The saved-only shortlist is keyed by news item,
+  // so it shows members, as does the reader switching merging off (plans/INSIGHT_CONTEXT.md §5).
+  const merge = mergingSyntheses();
+  const visible = features.filter((f) => f.properties.cluster || (merge
+    ? !(f.properties.synth_id && f.properties.kind !== 'synthesis')
+    : f.properties.kind !== 'synthesis'));
   const shown = State.savedOnly
-    ? features.filter((f) => !f.properties.cluster && f.properties.saved)
-    : features;
+    ? visible.filter((f) => !f.properties.cluster && f.properties.saved)
+    : visible;
   return {...collection, features: shown};
+}
+
+function mergingSyntheses() {
+  return State.mergeSyntheses && !State.savedOnly;
+}
+
+function updateEventsStatus(shown) {
+  if (!State.events.meta) return;   // nothing loaded yet
+  const meta = State.events.meta;
+  const reports = meta.synthesized || 0;
+  const events = (meta.returned || 0) - (meta.clustered ? 0 : reports);
+  if (State.savedOnly) {
+    setStatus(`${shown.features.length} saved of ${meta.total} events here`);
+  } else if (meta.clustered) {
+    setStatus(`${meta.total} events (clustered)`);
+  } else if (reports && mergingSyntheses()) {
+    setStatus(`${events} of ${meta.total} events · ${meta.collapsed} merged into `
+      + `${reports} synthes${reports === 1 ? 'is' : 'es'}`);
+  } else {
+    setStatus(`${events} of ${meta.total} events`);
+  }
 }
 
 function repaintSaved() {
   if (map && map.getSource('events')) {
-    map.getSource('events').setData(decorateAndFilter(State.events));
+    const shown = decorateAndFilter(State.events);
+    map.getSource('events').setData(shown);
+    updateEventsStatus(shown);
   }
   const count = Saved.size;
   const toggle = $('saved-only');
@@ -530,6 +769,12 @@ function applyColorMode() {
     const colorProp = eventLayerId === 'events-icons' ? 'icon-color' : 'circle-color';
     map.setPaintProperty(eventLayerId, colorProp, pointColorExpression());
     map.setPaintProperty('clusters', 'circle-color', clusterColorExpression());
+    if (map.getLayer('synth-rings')) {
+      map.setPaintProperty('synth-rings', 'circle-stroke-color', synthColorExpression());
+    }
+    if (map.getLayer('synth-icons')) {
+      map.setPaintProperty('synth-icons', 'icon-color', clusterColorExpression());
+    }
   }
   buildLegend();
   hideClusterTooltip();
@@ -566,6 +811,7 @@ async function refreshFrontline() {
       const geometry = data.layers?.[layer] ?? {type: 'MultiPolygon', coordinates: []};
       map.getSource(layer)?.setData({type: 'Feature', properties: {}, geometry});
     }
+    applyMovement(data.movement);
     const meta = data.meta || {};
     const parts = [];
     if (data.valid_at) {
@@ -575,7 +821,7 @@ async function refreshFrontline() {
     }
     if (meta.deepstate_id) parts.push('DeepStateMap');
     if (meta.isw_editdate) parts.push('ISW');
-    if (meta.degraded) parts.push(`⚠ ${meta.degraded}`);
+    if (meta.degraded) parts.push(`⚠ ${degradedText(meta)}`);
     $('frontline-meta').textContent = parts.join(' · ');
   } catch (err) {
     if (token === State.seq.frontline) setStatus(`frontline unavailable (${err.message})`, true);
@@ -634,14 +880,7 @@ async function refreshEvents() {
     State.events = data;
     const shown = decorateAndFilter(data);
     map.getSource('events').setData(shown);
-    const meta = data.meta || {};
-    if (State.savedOnly) {
-      setStatus(`${shown.features.length} saved of ${meta.total} events here`);
-    } else {
-      setStatus(meta.clustered
-        ? `${meta.total} events (clustered)`
-        : `${meta.returned} of ${meta.total} events`);
-    }
+    updateEventsStatus(shown);
   } catch (err) {
     if (token === State.seq.events) setStatus(`events unavailable (${err.message})`, true);
   }
@@ -676,16 +915,7 @@ function popupHTML(p, pager = null) {
   // the item's general summary otherwise. Absent until the summary task has run.
   const summary = p.summary
     ? `<p class="summary">${escapeHTML(p.summary)}</p>` : '';
-  // Several reports can share one spot (same settlement, stacked icons); the pager lets the
-  // reader step through the pile instead of only ever reaching the top marker.
-  const pagerRow = pager && pager.total > 1
-    ? `<div class="pager">
-        <button class="pager-btn" type="button" data-pop="prev" aria-label="Previous report here">‹</button>
-        <span class="pager-count">${pager.index + 1}/${pager.total}</span>
-        <button class="pager-btn" type="button" data-pop="next" aria-label="Next report here">›</button>
-        <span class="pager-note">reports at this spot</span>
-      </div>`
-    : '';
+  const pagerRow = pagerRowHTML(pager);
 
   return `<div class="popup" data-title-en="${escapeHTML(p.title || '')}"
        data-title-orig="${escapeHTML(p.title_original || '')}">
@@ -703,38 +933,150 @@ function popupHTML(p, pager = null) {
     ${claim}
     <p class="meta">${relativeTime(p.published_at)} · confidence ${confidence} · ${coords}
       · source tier ${p.reliability_tier ?? '—'}</p>
+    ${idsHTML([['news', p.news_item_id], ['event', p.id]])}
   </div>`;
+}
+
+/* Several reports can share one spot (same settlement, stacked icons); the pager lets the reader
+   step through the pile instead of only ever reaching the top marker. `back` returns from a
+   synthesis's member list to the synthesis itself. */
+function pagerRowHTML(pager) {
+  if (!pager || (pager.total <= 1 && !pager.back)) return '';
+  const steps = pager.total > 1
+    ? `<button class="pager-btn" type="button" data-pop="prev" aria-label="Previous report here">‹</button>
+        <span class="pager-count">${pager.index + 1}/${pager.total}</span>
+        <button class="pager-btn" type="button" data-pop="next" aria-label="Next report here">›</button>
+        <span class="pager-note">${escapeHTML(pager.note || 'reports at this spot')}</span>`
+    : '';
+  const back = pager.back
+    ? `<button class="pager-btn" type="button" data-pop="back"
+         aria-label="Back to the synthesized report">↩ synthesis</button>`
+    : '';
+  return `<div class="pager">${back}${steps}</div>`;
+}
+
+/* Stable ids for pinpointing a report when debugging: the news item, and the event — one
+   placement of it, since an article naming several places has one event per place. One click
+   selects an id for copying. */
+function idsHTML(pairs) {
+  const parts = pairs.filter(([, id]) => id != null)
+    .map(([label, id]) => `${label} <span class="id">#${escapeHTML(String(id))}</span>`);
+  return parts.length ? `<p class="meta ids">${parts.join(' · ')}</p>` : '';
+}
+
+/* A published report's own popup — the same content as its rail row: verdict, merged account,
+   disagreements — plus its members on the map here, each opening that report's normal popup. */
+function synthPopupHTML(s, members, pager = null) {
+  const cred = s.credibility || {verdict: s.verdict};
+  const verdict = synthVerdict(cred);
+  const glyph = (State.config?.glyphs || {})[s.event_type] || '·';
+  const typeLabel = EVENT_LABELS[s.event_type] || String(s.event_type || '').replace(/_/g, ' ');
+  const memberRows = members.map((f, i) => {
+    const m = f.properties;
+    return `<li><button type="button" class="link-btn" data-member="${i}">
+        <span class="pill p-${escapeHTML(m.perspective)}">${escapeHTML(m.perspective)}</span>
+        <span class="source">${escapeHTML(m.source_name)}</span> —
+        ${escapeHTML(m.title || '(untitled report)')}</button></li>`;
+  }).join('');
+  const placement = s.placement || {};
+  const placedAt = placement.precision === 'explicit'
+    ? `Placed at the explicit coordinates reported by ${escapeHTML(placement.source || 'a source')}`
+    : placement.place ? `Placed at ${escapeHTML(placement.place)} (place-name match)` : '';
+  return `<div class="popup synth-popup v-${escapeHTML(cred.verdict || 'unverified')}">
+    ${pagerRowHTML(pager)}
+    <div class="synth-head">
+      <span class="chip synth-chip" title="Written by the pipeline from the reports below —
+        not a source's own words">synthesized</span>
+      <span class="synth-badge" title="${escapeHTML(synthTooltip(cred))}">
+        ${verdict.glyph} ${escapeHTML(verdict.label)}</span>
+      ${cred.disputed ? '<span class="synth-disputed">⚠ disputed</span>' : ''}
+    </div>
+    <div class="synth-meta"><span class="glyph">${glyph}</span> ${escapeHTML(typeLabel)}
+      ${s.place ? ` · ${escapeHTML(s.place)}` : ''}
+      · ${relativeTime(s.last_reported_at)}</div>
+    <h3>${escapeHTML(s.headline || '(untitled synthesis)')}</h3>
+    ${s.summary ? `<p class="summary">${escapeHTML(s.summary)}</p>` : ''}
+    ${s.disagreements
+      ? `<p class="synth-disagreements">▸ Disagreements: ${escapeHTML(s.disagreements)}</p>` : ''}
+    ${members.length ? `<p class="meta">Merged from ${members.length} report${
+      members.length === 1 ? '' : 's'} on the map here:</p>
+      <ul class="synth-pop-members">${memberRows}</ul>` : ''}
+    ${placedAt ? `<p class="meta">${placedAt}</p>` : ''}
+    ${idsHTML([['synthesis', s.synth_id]])}
+  </div>`;
+}
+
+/* The report's feature as the API sent it. Features queried from the map have their nested
+   objects (credibility, placement) flattened to JSON strings, so popups read the original. */
+function synthesisFeature(id) {
+  return (State.events.features || []).find(
+    (f) => f.properties.kind === 'synthesis' && f.properties.synth_id === id);
+}
+
+function synthesisMembers(id) {
+  return (State.events.features || [])
+    .filter((f) => f.properties.synth_id === id && f.properties.kind !== 'synthesis')
+    .sort((a, b) => String(b.properties.published_at).localeCompare(String(a.properties.published_at)));
 }
 
 function onEventClick(e) {
   // Every marker under the click, not just the topmost: co-located events stack their icons,
   // and the ones underneath would otherwise be unreachable. GeoJSON sources are tiled
   // internally, so the same feature can be reported more than once — dedupe by event id.
+  // A report marker and its type icon are two layers of one feature; they dedupe the same way.
   const seen = new Set();
   const group = (e.features || [])
     .filter((f) => {
-      const key = f.properties.id ?? `${f.properties.news_item_id}:${f.properties.event_type}`;
+      const p = f.properties;
+      const key = p.kind === 'synthesis' ? `synth:${p.synth_id}`
+        : p.id ?? `${p.news_item_id}:${p.event_type}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     })
-    .sort((a, b) => String(b.properties.published_at).localeCompare(String(a.properties.published_at)));
+    // Syntheses first, the best-sourced first: they stand for the most reports.
+    .sort((a, b) => (b.properties.kind === 'synthesis') - (a.properties.kind === 'synthesis')
+      || (Number(b.properties.sources) || 0) - (Number(a.properties.sources) || 0)
+      || String(b.properties.published_at).localeCompare(String(a.properties.published_at)));
   if (group.length) openEventPopup(group);
 }
 
 /* One popup paging through a stack of markers with ‹ ›, newest first. A single feature renders
-   exactly the old popup — no pager row. */
-function openEventPopup(features, startIndex = 0) {
+   exactly the old popup — no pager row. A synthesis renders its own popup, whose member rows
+   reopen the popup on that synthesis's members, with a way back. */
+function openEventPopup(features, startIndex = 0, {note = null, back = null} = {}) {
   const popup = new maplibregl.Popup({closeButton: true, maxWidth: '300px'});
   const render = (i) => {
     const index = ((i % features.length) + features.length) % features.length;
     const feature = features[index];
+    const pager = {index, total: features.length, note, back, onPage: render};
     // The stack is "under one click", not necessarily one exact point — follow the current item.
     popup.setLngLat(feature.geometry.coordinates);
-    popup.setHTML(popupHTML(feature.properties, {index, total: features.length}));
+    if (feature.properties.kind === 'synthesis') {
+      const id = feature.properties.synth_id;
+      const synth = synthesisFeature(id) || feature;
+      const members = synthesisMembers(id);
+      popup.setHTML(synthPopupHTML(synth.properties, members, pager));
+      if (!popup.isOpen()) popup.addTo(map);
+      const root = popup.getElement();
+      wirePopup(root, feature.properties, {...pager, back: null});
+      root.querySelectorAll('[data-member]').forEach((button) => {
+        button.addEventListener('click', () => {
+          popup.remove();
+          openEventPopup(members, Number(button.dataset.member), {
+            note: 'reports in this synthesis',
+            back: () => openEventPopup([synth]),
+          });
+        });
+      });
+      return;
+    }
+    popup.setHTML(popupHTML(feature.properties, pager));
     if (!popup.isOpen()) popup.addTo(map);
-    wirePopup(popup.getElement(), feature.properties,
-      {index, total: features.length, onPage: render});
+    wirePopup(popup.getElement(), feature.properties, {
+      ...pager,
+      back: back && (() => { popup.remove(); back(); }),
+    });
   };
   render(startIndex);
   return popup;
@@ -748,6 +1090,9 @@ function wirePopup(root, props, pager = null) {
       ?.addEventListener('click', () => pager.onPage(pager.index - 1));
     root.querySelector('[data-pop=next]')
       ?.addEventListener('click', () => pager.onPage(pager.index + 1));
+  }
+  if (pager && pager.back) {
+    root.querySelector('[data-pop=back]')?.addEventListener('click', pager.back);
   }
   const star = root.querySelector('[data-pop=star]');
   if (star) {
@@ -829,13 +1174,44 @@ function onClusterHover(e) {
   const html = `<div class="cluster-tip"><strong>${props.count} reports</strong>
       <div class="verdict">${verdict}</div>${rows}
       <div class="hint">click to zoom in</div></div>`;
+  showMapTip(feature.geometry.coordinates, html);
+}
 
+function showMapTip(coordinates, html) {
   if (!clusterTooltip) {
     clusterTooltip = new maplibregl.Popup({
       closeButton: false, closeOnClick: false, offset: 14, className: 'tip-popup',
     });
   }
-  clusterTooltip.setLngLat(feature.geometry.coordinates).setHTML(html).addTo(map);
+  clusterTooltip.setLngLat(coordinates).setHTML(html).addTo(map);
+}
+
+/* A report marker's colour states a lean and its size a source count; the tooltip states the
+   verdict and the numbers, so neither is colour- or size-alone. */
+function onSynthHover(e) {
+  const feature = e.features?.[0];
+  if (!feature) return;
+  // City-centre geocoding stacks reports on one point; name the stack instead of its top item.
+  const ids = [...new Set((e.features || []).map((f) => f.properties.synth_id))];
+  if (ids.length > 1) {
+    const items = ids.map((id) => synthesisFeature(id)?.properties).filter(Boolean)
+      .sort((a, b) => (b.sources || 0) - (a.sources || 0));
+    showMapTip(feature.geometry.coordinates, `<div class="cluster-tip">
+        <strong>${ids.length} synthesized reports here</strong>
+        ${items.slice(0, 3).map((p) => `<div class="row">${synthVerdict(p.credibility || {}).glyph}
+          ${escapeHTML(p.headline || '')}</div>`).join('')}
+        <div class="hint">click to page through them</div></div>`);
+    return;
+  }
+  const props = (synthesisFeature(feature.properties.synth_id) || feature).properties;
+  const cred = props.credibility || {verdict: props.verdict};
+  const verdict = synthVerdict(cred);
+  showMapTip(feature.geometry.coordinates, `<div class="cluster-tip">
+      <strong>${verdict.glyph} ${escapeHTML(verdict.label)}</strong>
+      <div class="verdict">${escapeHTML(synthTooltip(cred))}</div>
+      <div>${escapeHTML(props.headline || '')}</div>
+      <div class="hint">synthesized report · click to read it and its ${
+        props.member_count} reports here</div></div>`);
 }
 
 function hideClusterTooltip() {
@@ -883,6 +1259,25 @@ function buildFilters() {
   });
   $('layer-ru').addEventListener('change', (e) => toggleLayers(['ru-fill', 'ru-line'], e.target.checked));
   $('layer-grey').addEventListener('change', (e) => toggleLayers(['grey-fill', 'grey-line'], e.target.checked));
+  $('layer-movement').addEventListener('change', (e) => {
+    toggleLayers(['move-arrows', 'move-outline'], e.target.checked);
+    if (!e.target.checked) hideClusterTooltip();
+  });
+
+  // Merging is on by default; switching it off is remembered in this browser. It is a pure
+  // repaint — the payload always carries both the report markers and their tagged members.
+  try {
+    const prefs = JSON.parse(localStorage.getItem(MAP_PREFS_KEY) || '{}');
+    if (prefs.mergeSyntheses === false) State.mergeSyntheses = false;
+  } catch { /* defaults */ }
+  $('merge-syntheses').checked = State.mergeSyntheses;
+  $('merge-syntheses').addEventListener('change', (e) => {
+    State.mergeSyntheses = e.target.checked;
+    try {
+      localStorage.setItem(MAP_PREFS_KEY, JSON.stringify({mergeSyntheses: State.mergeSyntheses}));
+    } catch { /* private mode: the choice lasts this session */ }
+    repaintSaved();
+  });
 
   // Panels start collapsed; each one remembers its last open/closed choice in this browser.
   let panelState = {};
@@ -973,7 +1368,15 @@ function buildLegend() {
       <li><span class="ramp" aria-hidden="true"></span></li>
       <li class="ramp-ends"><span>${beneficiary ? 'all favour Ukraine' : 'all Ukrainian'}</span>
         <span>balanced</span>
-        <span>${beneficiary ? 'all favour Russia' : 'all Russian'}</span></li>`;
+        <span>${beneficiary ? 'all favour Russia' : 'all Russian'}</span></li>
+      ${State.movementAvailable ? `<li>${moveArrowHTML(LEAN_RU)}${moveArrowHTML(LEAN_UA)}<span>
+        <em>Arrows</em> show where DeepStateMap's line moved in the last two weeks, pointing the
+        way it moved: red = Russian advance, blue = Ukrainian. Faded = more than a week ago. Hover
+        one for the area, dates and whether ISW's map agrees.</span></li>` : ''}
+      <li>${synthIconHTML()}<span>A <em>ringed marker</em> is a synthesized report: several
+        sources at one place merged into one account. Its colour uses the same scale, it grows
+        with the number of sources, and it replaces their individual markers — click it for
+        the merged account and each report.</span></li>`;
   }
 
   const typeList = $('legend-types');
@@ -1323,7 +1726,15 @@ function synthRow(item) {
     // Plain camera move — needs no loaded() gate. Gating on map.loaded() here was a dead end:
     // it is false whenever a repaint is pending (the resize in switchTab, the 90 s events
     // refresh), and the 'load' event it would then wait for only ever fires once, at boot.
-    if (map) map.flyTo({center: item.centroid, zoom: 11, duration: 900});
+    if (!map) return;
+    // The report's own marker point (its most precise member), and on arrival its popup — the
+    // map marker and this row are one report (plans/INSIGHT_CONTEXT.md §5).
+    const point = item.point || item.centroid;
+    map.once('moveend', () => openEventPopup([{
+      geometry: {type: 'Point', coordinates: point},
+      properties: {...item, kind: 'synthesis', synth_id: item.id},
+    }]));
+    map.flyTo({center: point, zoom: 11, duration: 900});
   });
   li.append(show);
   return li;
@@ -1375,6 +1786,7 @@ function showOnMap(event, item) {
     openEventPopup([{
       geometry: {type: 'Point', coordinates: [event.lon, event.lat]},
       properties: {
+        id: event.id,
         event_type: event.event_type,
         news_item_id: item.id,
         perspective: item.source.perspective,

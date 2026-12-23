@@ -1,10 +1,12 @@
 """Cross-source synthesis (plans/SYNTHESIS.md): clustering, credibility, LLM stage, API."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 from sqlalchemy import text
 
+from app.config import settings
 from app.extensions import db
 from app.models import ExtractedEvent, NewsItem, SynthesizedReport, content_hash
 from app.services import llm
@@ -58,11 +60,63 @@ class TestClustering:
         result = cluster_events()
         assert result.founded == 2 and result.joined == 0
 
-    def test_types_never_mix(self, make_source, make_event):
+    def test_types_outside_a_family_never_mix(self, make_source, make_event):
+        make_event(make_source("ukrainian"), event_type="shelling", lat=48.0, lon=37.0)
+        make_event(make_source("russian"), event_type="frontline_claim", lat=48.0, lon=37.0)
+        result = cluster_events()
+        assert result.founded == 2 and result.joined == 0
+
+    def test_strike_family_clusters_together(self, make_source, make_event):
+        """Outlets label one strike deep_strike or shelling; that must not split the story."""
         make_event(make_source("ukrainian"), event_type="shelling", lat=48.0, lon=37.0)
         make_event(make_source("russian"), event_type="deep_strike", lat=48.0, lon=37.0)
         result = cluster_events()
-        assert result.founded == 2 and result.joined == 0
+        assert result.founded == 1 and result.joined == 1
+        (report,) = _reports()
+        assert report.event_type == "shelling", "a tie keeps the founding type"
+
+    def test_report_type_follows_the_member_majority(self, make_source, make_event):
+        make_event(make_source("ukrainian"), event_type="shelling", lat=48.0, lon=37.0)
+        make_event(make_source("russian"), event_type="deep_strike", lat=48.0, lon=37.0)
+        make_event(make_source("western"), event_type="deep_strike", lat=48.0, lon=37.0)
+        cluster_events()
+        (report,) = _reports()
+        assert report.member_count == 3
+        assert report.event_type == "deep_strike"
+
+    def test_span_cap_founds_a_new_report(self, make_source, make_event, monkeypatch):
+        """A city under daily attack must not stay one report for a week."""
+        monkeypatch.setattr("app.services.synthesis.settings",
+                            dataclasses.replace(settings, synth_max_span_hours=6))
+        make_event(make_source("ukrainian"), event_type="shelling", lat=48.0, lon=37.0,
+                   occurred_at=_utc(20))
+        cluster_events()
+        make_event(make_source("russian"), event_type="shelling", lat=48.0, lon=37.0,
+                   occurred_at=_utc(16))
+        make_event(make_source("western"), event_type="shelling", lat=48.0, lon=37.0,
+                   occurred_at=_utc(10))
+        result = cluster_events()
+        assert result.joined == 1, "4 h after the founder stays inside the cap"
+        assert result.founded == 1, "10 h after the founder would stretch the report to 10 h"
+        first, second = _reports()
+        assert first.last_reported_at - first.first_reported_at <= dt.timedelta(hours=6)
+        assert second.member_count == 1
+
+    def test_one_pass_checks_the_span_against_the_widened_window(
+            self, make_source, make_event, monkeypatch):
+        """A backfill pass must apply the cap to the window as it grows within the pass, not to
+        the founding event's timestamp alone."""
+        monkeypatch.setattr("app.services.synthesis.settings",
+                            dataclasses.replace(settings, synth_max_span_hours=4))
+        make_event(make_source("ukrainian"), event_type="shelling", lat=48.0, lon=37.0,
+                   occurred_at=_utc(20))
+        make_event(make_source("russian"), event_type="shelling", lat=48.0, lon=37.0,
+                   occurred_at=_utc(17))
+        # 2 h from the founder, but 5 h from the member that joined just before it.
+        make_event(make_source("western"), event_type="shelling", lat=48.0, lon=37.0,
+                   occurred_at=_utc(22))
+        result = cluster_events()
+        assert result.joined == 1 and result.founded == 2
 
     def test_arming_needs_distinct_sources_not_items(self, make_source, make_event):
         source = make_source("ukrainian")
@@ -269,6 +323,34 @@ class TestSynthesizeBatch:
         assert fresh.summary_en == "Merged summary."
         assert fresh.disagreements_en == "counts differ"
         assert fresh.synthesized_member_count == fresh.member_count
+
+    def test_members_feed_their_location_summary(self, make_source, make_event, monkeypatch):
+        """A multi-city article must contribute only what it says about this report's place."""
+        from celery_worker.tasks.synthesize import synthesize_reports_batch
+
+        events = [
+            make_event(make_source(perspective), event_type="shelling", lat=48.0, lon=37.0)
+            for perspective in ("ukrainian", "russian", "western")
+        ]
+        for event in events:
+            event = db.session.get(ExtractedEvent, event.id)
+            event.summary_en = f"Shelling here, per item {event.news_item_id}."
+            event.news_item.summary_en = "A strike wave hit Kyiv, Odesa and Kherson."
+        db.session.get(ExtractedEvent, events[0].id).summary_en = None
+        db.session.commit()
+        cluster_events()
+
+        sent = []
+        monkeypatch.setattr(llm, "synthesize_batch", lambda items: sent.extend(items) or {
+            i["idx"]: {"idx": i["idx"], "headline": "H", "summary": "S"} for i in items
+        })
+        synthesize_reports_batch()
+        summaries = sorted(r["summary"] for r in sent[0]["reports"])
+        assert summaries == sorted([
+            "A strike wave hit Kyiv, Odesa and Kherson.",  # no location summary: item fallback
+            f"Shelling here, per item {events[1].news_item_id}.",
+            f"Shelling here, per item {events[2].news_item_id}.",
+        ])
 
     def test_failure_releases_with_attempt_count(self, make_source, make_event, monkeypatch):
         from celery_worker.tasks.synthesize import synthesize_reports_batch

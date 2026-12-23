@@ -129,6 +129,24 @@ class Settings:
     gazetteer_min_similarity: float = field(
         default_factory=lambda: _env("GAZETTEER_MIN_SIMILARITY", 0.55)
     )
+    # --- front movement arrows (plans/FRONT_MOVEMENT.md) ---------------------------------------
+    # Window of upstream map changes the map shows as arrows; changes older than the recent part
+    # draw faded. Anchored on the frontline instant shown, so time travel moves it along.
+    front_move_days: float = field(default_factory=lambda: _env("FRONT_MOVE_DAYS", 14.0))
+    front_move_recent_days: float = field(
+        default_factory=lambda: _env("FRONT_MOVE_RECENT_DAYS", 7.0)
+    )
+    # Patches of one side within this distance, inside the window, are one sector → one arrow;
+    # a sector smaller than the minimum draws nothing.
+    front_move_cluster_km: float = field(default_factory=lambda: _env("FRONT_MOVE_CLUSTER_KM", 1.5))
+    front_move_min_km2: float = field(default_factory=lambda: _env("FRONT_MOVE_MIN_KM2", 0.5))
+    # Per-version diffing: a morphological opening of this radius drops redraw slivers (anything
+    # thinner than twice it), then patches below the minimum area are not stored. DeepState's
+    # version-to-version changes measured 1-2 solid patches per update, so this barely bites.
+    front_change_open_m: float = field(default_factory=lambda: _env("FRONT_CHANGE_OPEN_M", 100.0))
+    front_change_min_km2: float = field(
+        default_factory=lambda: _env("FRONT_CHANGE_MIN_KM2", 0.05)
+    )
     # --- cross-source synthesis (plans/SYNTHESIS.md) --------------------------------------------
     # Member-to-report join radius. Deliberately tighter than CLAIM_JOIN_KM: same-type events a
     # day apart within 3 km are one story, while two frontline claims 5 km apart may legitimately
@@ -139,6 +157,12 @@ class Settings:
     # Join window and auto-close horizon: a report stops accepting members this long after its
     # last one, so recurrent shelling of one city yields roughly one synthesis per active day.
     synth_window_hours: float = field(default_factory=lambda: _env("SYNTH_WINDOW_HOURS", 24.0))
+    # Maximum first-to-last member span of one report. Without it the sliding window kept a city
+    # under daily attack in one report for a week (plans/INSIGHT_CONTEXT.md §4.3); 36 h still
+    # covers one incident's reporting tail.
+    synth_max_span_hours: float = field(
+        default_factory=lambda: _env("SYNTH_MAX_SPAN_HOURS", 36.0)
+    )
     # New members before an already-synthesized report is re-synthesized (hysteresis, so a hot
     # cluster does not burn a prompt per repost). A debunk joining always forces a re-pass.
     synth_refresh_min_new: int = field(default_factory=lambda: _env("SYNTH_REFRESH_MIN_NEW", 3))

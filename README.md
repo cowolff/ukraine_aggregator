@@ -23,7 +23,14 @@ browsers ── nginx ──► web (Flask/gunicorn, stateless)      Redis ─�
 assessment) are pulled independently. Where they *agree* is rendered as Russian control; where they
 *disagree* — plus DeepState's own "unknown status" areas and a buffer around every unconfirmed
 claim — is rendered as grey zone. Two unrelated sources currently agree to within ~3% on total
-occupied area, which is what makes the disagreement band meaningful.
+occupied area, which is what makes the disagreement band meaningful. ISW is read from the web map
+behind its own interactive map, where it publishes daily (`plans/FRONT_MOVEMENT.md` §2).
+
+**Front movement.** Small arrows show where DeepStateMap's line moved over the last 14 days,
+pointing the way it moved — red for Russian advances, blue for Ukrainian ones, faded after a week.
+Each DeepState version is compared with the one before it, so ground that changed hands twice
+shows both moves; hovering an arrow gives the area, the dates and whether ISW's map agrees.
+(`plans/FRONT_MOVEMENT.md`.)
 
 **Geolocated events.** RSS feeds and public Telegram channels are polled, deduplicated, filtered by
 a war-relevance regex, then run through an LLM that extracts event type, settlement names and any
@@ -49,15 +56,19 @@ no tokens are spent on news nobody will see.
 
 **Synthesized reports when sources converge.** When several distinct sources report same-type
 events within ~3 km of each other inside a rolling day, the cluster becomes one pipeline-written
-report, threaded into the general news rail and the Feed tab at its place in the timeline: an LLM merges the accounts and names their
+report (deep strikes and shelling count as one type — outlets label the same strike either way —
+and one report spans at most 36 h, so a city under daily attack gets one report per incident,
+not one per week), threaded into the general news rail and the Feed tab at its place in the timeline: an LLM merges the accounts and names their
 disagreements (casualty counts, attribution) instead of averaging them away, and a
 **code-derived credibility verdict** — `confirmed` / `corroborated` / `reported` / `unverified`,
 computed from the sources' reliability tiers and perspective classes, never by the model — tells
 the reader how much to believe it. A debunk joining the cluster caps the verdict and flags it
 disputed. Daily roundups are excluded from counting (two digests both naming a town are not two
 reports of one event), and one source posting five updates is one source. Every synthesis links
-its member reports; clicking it flies the map to the cluster. (`/api/synthesis`,
-plans/SYNTHESIS.md.)
+its member reports; clicking it flies the map to the cluster. On the map, the report's own
+ringed marker replaces its members' markers (switchable in Filters), placed at the most precisely
+located member, and its popup leads into each report. (`/api/synthesis`,
+plans/SYNTHESIS.md, plans/INSIGHT_CONTEXT.md.)
 
 **Everything in English, originals one click away.** Headlines and snippets are translated by the
 same LiteLLM model that does extraction, stored alongside the untouched original. Every translated
@@ -186,7 +197,10 @@ Algorithm constants live in `app/config.py` and are all env-overridable:
 `GAZETTEER_MIN_SIMILARITY` (0.55), `LLM_BATCH_SIZE` (8), `LLM_MAX_BODY_CHARS` (4000),
 `LLM_REASONING` (none), `LLM_CONCURRENCY` (4 — see `docker-compose.loadtest.yml`),
 `SNAPSHOT_SIMPLIFY_TOLERANCES`, and the synthesis knobs `SYNTH_JOIN_KM` (3), `SYNTH_MIN_SOURCES`
-(3), `SYNTH_WINDOW_HOURS` (24), `SYNTH_REFRESH_MIN_NEW` (3), `SYNTH_MAX_MEMBERS_IN_PROMPT` (12).
+(3), `SYNTH_WINDOW_HOURS` (24), `SYNTH_MAX_SPAN_HOURS` (36), `SYNTH_REFRESH_MIN_NEW` (3), `SYNTH_MAX_MEMBERS_IN_PROMPT` (12),
+and the front-movement knobs `FRONT_MOVE_DAYS` (14), `FRONT_MOVE_RECENT_DAYS` (7),
+`FRONT_MOVE_CLUSTER_KM` (1.5), `FRONT_MOVE_MIN_KM2` (0.5), `FRONT_CHANGE_OPEN_M` (100),
+`FRONT_CHANGE_MIN_KM2` (0.05).
 
 **If your proxy model is not a reasoning model** with a small context window, set
 `LLM_REASONING=auto` and raise `LLM_CONTEXT_TOKENS`. Batches are sized to the real context window
@@ -197,10 +211,10 @@ automatically, so `LLM_BATCH_SIZE` is an upper bound rather than a fixed count.
 | Endpoint | Notes |
 |---|---|
 | `GET /api/config` | poll interval, map defaults, event types, colours, glyphs |
-| `GET /api/frontline?detail=low\|mid\|high&at=ISO` | `{valid_at, built_at, layers:{ru, grey}, meta}`. `at` returns the newest snapshot valid at or before that instant |
-| `GET /api/events?bbox=&from=&to=&types=&perspectives=&limit=&zoom=&cluster=off` | GeoJSON; clusters above 500 matches unless `cluster=off`. Windowed on `occurred_at`, so backfilled history lands on the right date |
+| `GET /api/frontline?detail=low\|mid\|high&at=ISO` | `{valid_at, built_at, layers:{ru, grey}, meta, movement}`. `at` returns the newest snapshot valid at or before that instant; `movement` is the arrows layer for the 14 days up to it (`plans/FRONT_MOVEMENT.md`) |
+| `GET /api/events?bbox=&from=&to=&types=&perspectives=&limit=&zoom=&cluster=off` | GeoJSON; clusters above 500 markers unless `cluster=off`. Windowed on `occurred_at`, so backfilled history lands on the right date. Events belonging to a published synthesized report carry its `synth_id`, and the report comes along as one `kind: "synthesis"` feature at its display point (`plans/INSIGHT_CONTEXT.md` §5) |
 | `GET /api/news?cursor=&perspective=&source_id=&q=&placement=&max_tier=&order=&from=&to=&limit=` | cursor-paginated. `placement=placed\|unplaced` splits by "has ≥1 visible event with a map position"; `max_tier` keeps sources at or above that reliability (1 = best); `from`/`to` window on `published_at`. Default order is ingest (`id`); `order=published` sorts by reporting time with an opaque keyset cursor |
-| `GET /api/synthesis?from=&to=&limit=` | cross-source synthesized reports, newest first, windowed on when their members were reported. Each carries the merged summary, the disagreements between accounts, the member sources, and a code-derived credibility verdict with its inputs (`plans/SYNTHESIS.md`) |
+| `GET /api/synthesis?from=&to=&limit=` | cross-source synthesized reports, newest first, windowed on when their members were reported. Each carries the merged summary, the disagreements between accounts, the member sources, and a code-derived credibility verdict with its inputs, plus `point` — where the map draws it (`plans/SYNTHESIS.md`) |
 | `GET /api/timeline` | scrubber bounds, the instants snapshots exist for, and events per day |
 | `GET /api/notifications` | active banners within their time window |
 | `GET /healthz` | db, redis, last build, pending extractions, degraded sources |
@@ -240,8 +254,10 @@ block datacenter IPs) marks `degraded` but never `dead`. A Telegram channel whos
 zero messages five times running is flagged as markup drift rather than crashing the poller.
 
 **Upstream outages.** If DeepStateMap or ISW is unavailable the last stored geometry keeps serving
-and the build records `degraded: single_upstream:<provider>`; if the LLM proxy is down, items stay
-`pending` and everything else keeps working.
+and the build records `degraded: single_upstream:<provider>`. A source that still answers but has
+stopped publishing is caught by its own date: a map more than 72 h old marks the build
+`degraded: stale_upstream:<provider>`, and the map footer says how old it is. If the LLM proxy is
+down, items stay `pending` and everything else keeps working.
 
 **Scaling.** The web tier is stateless — replicate it behind nginx. Work is split across three
 queues: `control` (the dispatchers that decide what runs), `default` (polling, geocoding, rules,

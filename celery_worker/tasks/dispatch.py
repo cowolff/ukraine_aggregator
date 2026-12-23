@@ -44,11 +44,12 @@ def dispatch_llm() -> dict:
               (SELECT count(*) FROM news_items
                 WHERE llm_status IN ('pending','failed') AND llm_attempts < 3) AS extract_pending,
               (SELECT count(*) FROM news_items
-                WHERE translation_status IN ('pending','failed')) AS translate_pending,
+                WHERE translation_status IN ('pending','failed')
+                  AND translation_attempts < 3) AS translate_pending,
               -- Mirrors the summariser's claim gate: an item still waiting on extraction is not
               -- claimable yet, so counting it would waste a slot on an empty batch.
               (SELECT count(*) FROM news_items
-                WHERE summary_status IN ('pending','failed')
+                WHERE summary_status IN ('pending','failed') AND summary_attempts < 3
                   AND llm_status NOT IN ('pending','processing')) AS summarize_pending,
               -- Armed synthesized reports (plans/SYNTHESIS.md). Volume is tiny — clusters, not
               -- items — but it must be in the split so a translation backlog cannot starve it.

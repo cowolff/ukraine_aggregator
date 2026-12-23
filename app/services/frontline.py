@@ -133,8 +133,19 @@ def build(force: bool = False, at: dt.datetime | None = None) -> dict:
         "deepstate_area_km2": (deepstate.meta or {}).get("area_km2") if deepstate else None,
         "isw_area_km2": (isw.meta or {}).get("area_km2") if isw else None,
         "declared_grey_id": declared_grey.upstream_version if declared_grey else None,
+        "deepstate_valid_at": deepstate.valid_at.isoformat() if deepstate else None,
+        "isw_valid_at": isw.valid_at.isoformat() if isw else None,
         "degraded": None,
     }
+    # Freshness by the instant a layer depicts, not by when it was fetched: a source that still
+    # answers but has stopped publishing looks healthy to its puller — ISW's hosted service sat
+    # frozen for two weeks that way (plans/FRONT_MOVEMENT.md §2). The build still uses it; the
+    # flag reaches the map footer so the reader knows which side of the comparison is old.
+    as_of = at or dt.datetime.now(dt.timezone.utc)
+    stale = [
+        row.provider for row in (deepstate, isw)
+        if row is not None and as_of - row.valid_at > dt.timedelta(hours=UPSTREAM_STALE_HOURS)
+    ]
 
     if deepstate and isw:
         agreed_sql = "ST_Intersection(ds.geom, isw.geom)"
@@ -153,6 +164,9 @@ def build(force: bool = False, at: dt.datetime | None = None) -> dict:
         source_cte = "ds AS (SELECT geom FROM upstream_geometries WHERE id = :ds_id)"
         params = {"ds_id": only.id}
         isw = None
+
+    if stale and not baselines["degraded"]:
+        baselines["degraded"] = "stale_upstream:" + ",".join(stale)
 
     # "Has the baseline already absorbed this claim?" depends on the instant the baseline
     # *depicts*, not on when we happened to download it. Using fetched_at made the answer depend
@@ -402,4 +416,19 @@ def latest_snapshots(detail: str = "mid", at: dt.datetime | None = None) -> dict
         "detail": tier,
         "layers": layers,
         "meta": meta,
+        # Arrows for the window ending at the frontline instant shown (plans/FRONT_MOVEMENT.md).
+        "movement": _movement(valid_at or at),
     }
+
+
+def _movement(until: dt.datetime | None) -> dict:
+    """The movement layer, or an empty one: arrows are an annotation, and a failure there must
+    never cost the reader the frontline itself."""
+    from app.services.front_movement import movement_layer
+
+    try:
+        return movement_layer(until)
+    except Exception as exc:
+        db.session.rollback()
+        log.error("movement layer failed: %s: %s", type(exc).__name__, exc)
+        return {"type": "FeatureCollection", "features": [], "meta": {"error": True}}

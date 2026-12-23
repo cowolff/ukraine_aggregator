@@ -27,6 +27,11 @@ services:
       dockerfile: Dockerfile.web
     expose:
       - "5001"
+    # nginx proxies to this alias, not to "web": when nginx also sits on a shared reverse-proxy
+    # network, another stack's "web" service resolves there too and steals the traffic.
+    networks:
+      default:
+        aliases: [ukraine-aggregator-web]
     env_file: [.env]
     environment:
       DATABASE_URL: postgresql+psycopg://ukraine:ukraine@postgis:5432/ukraine

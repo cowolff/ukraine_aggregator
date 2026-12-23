@@ -69,7 +69,14 @@ class SynthesizedReport(db.Model):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
+    # Running centroid of the members. The clustering join radius is measured from it.
     geom = mapped_column(Geometry("POINT", srid=4326, spatial_index=False), nullable=False)
+    # Where the map draws the report: the most precisely located member's point
+    # (plans/INSIGHT_CONTEXT.md §5.3). display_meta says which member and how it was placed.
+    display_geom = mapped_column(Geometry("POINT", srid=4326, spatial_index=False))
+    display_meta: Mapped[dict] = mapped_column(
+        JSONType, nullable=False, server_default=text("'{}'")
+    )
     gazetteer_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("gazetteer.id"))
     # Denormalised display name (modal gazetteer entry of the members, else raw place name).
     place_name: Mapped[str | None] = mapped_column(Text)

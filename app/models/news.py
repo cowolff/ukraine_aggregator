@@ -86,6 +86,9 @@ class NewsItem(db.Model):
     translation_status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'pending'")
     )
+    translation_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     translation_claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # General English summary of the item's content. Location-focused summaries live on the
     # extracted events (one per distinct place name), with this as the fallback.
@@ -93,6 +96,7 @@ class NewsItem(db.Model):
     summary_status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'pending'")
     )
+    summary_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     summary_claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
     source = relationship("Source", lazy="joined")

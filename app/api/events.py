@@ -1,7 +1,15 @@
-"""GeoJSON event feed with bbox/time/type/perspective filters, clustering and blackout masking."""
+"""GeoJSON event feed with bbox/time/type/perspective filters, clustering and blackout masking.
+
+In point mode, events belonging to a published synthesized report are tagged with its `synth_id`
+and the report is added as one `kind: "synthesis"` feature, so the map can draw one marker for
+the report instead of a stack of its members (plans/INSIGHT_CONTEXT.md §5). Members are tagged
+rather than removed: the report popup pages into them, and the saved-only shortlist and the
+"merge into syntheses" toggle need them without a refetch.
+"""
 from __future__ import annotations
 
 import datetime as dt
+from collections import defaultdict
 
 from flask import request
 from sqlalchemy import text
@@ -11,6 +19,7 @@ from app.config import settings
 from app.extensions import db
 from app.models import EVENT_TYPES, PERSPECTIVES
 from app.services.geo import parse_bbox
+from app.services.synthesis import served_report_clause
 
 MAX_LIMIT = 2000
 
@@ -140,17 +149,53 @@ BASE_FROM = """
 """
 
 
+def _collapse_join(params: dict) -> tuple[str, str]:
+    """The join naming each event's published synthesized report, and the column holding it.
+
+    A report collapses its members exactly when the rail would show it: published, inside the
+    window on last_reported_at (as /api/synthesis), and under a type filter of a selected type.
+    Under a perspective filter nothing collapses — a cross-source report matches no single
+    perspective (plans/INSIGHT_CONTEXT.md §5.2). Lateral with LIMIT 1, so an event can never
+    duplicate its row even if it were ever a member of two reports.
+    """
+    if params.get("perspectives"):
+        return "", "NULL::bigint"
+    conditions = [served_report_clause("r"), "r.last_reported_at >= :time_from"]
+    if params.get("time_to"):
+        conditions.append("r.last_reported_at <= :time_to")
+    if params.get("types"):
+        conditions.append("r.event_type = ANY(:types)")
+    join = f"""
+    LEFT JOIN LATERAL (
+        SELECT r.id FROM synthesis_members sm
+        JOIN synthesized_reports r ON r.id = sm.report_id
+        WHERE sm.event_id = e.id AND {" AND ".join(conditions)}
+        ORDER BY r.id DESC LIMIT 1
+    ) sr ON true
+    """
+    return join, "sr.id"
+
+
 def _build(params: dict, bbox, zoom: int, allow_clusters: bool = True) -> dict:
     where = _where(bbox, params)
-    total = int(
-        db.session.execute(text(f"SELECT count(*) {BASE_FROM} WHERE {where}"), params).scalar() or 0
-    )
+    join, synth = _collapse_join(params)
+    counts = db.session.execute(
+        text(
+            f"SELECT count(*) AS total, count({synth}) AS collapsed, "
+            f"count(DISTINCT {synth}) AS reports {BASE_FROM} {join} WHERE {where}"
+        ),
+        params,
+    ).first()
+    total, collapsed, reports = int(counts.total), int(counts.collapsed), int(counts.reports)
+    # The point/cluster decision counts what would actually be drawn: a published report is one
+    # marker however many members it has. Clusters themselves still count individual reports.
+    markers = total - collapsed + reports
 
-    if allow_clusters and total > settings.events_cluster_threshold:
+    if allow_clusters and markers > settings.events_cluster_threshold:
         features = _clusters(where, params, zoom)
         clustered = True
     else:
-        features = _points(where, params)
+        features = _points(where, params, join, synth)
         clustered = False
 
     return {
@@ -160,16 +205,19 @@ def _build(params: dict, bbox, zoom: int, allow_clusters: bool = True) -> dict:
             "total": total,
             "clustered": clustered,
             "returned": len(features),
+            "collapsed": collapsed,
+            "synthesized": reports,
             "window_from": params["time_from"].isoformat(),
         },
     }
 
 
-def _points(where: str, params: dict) -> list[dict]:
+def _points(where: str, params: dict, join: str = "", synth: str = "NULL::bigint") -> list[dict]:
     rows = db.session.execute(
         text(
             f"""
             SELECT e.id, e.news_item_id, e.event_type, e.confidence, e.coord_source, e.claimed_by,
+                   {synth} AS synth_id,
                    ST_X(e.geom) AS lon, ST_Y(e.geom) AS lat,
                    s.name AS source_name, s.perspective, s.reliability_tier,
                    n.title, n.title_en, n.url, n.published_at, e.created_at, e.occurred_at,
@@ -182,6 +230,7 @@ def _points(where: str, params: dict) -> list[dict]:
                       JOIN frontline_claims c ON c.id = l.claim_id
                      WHERE l.event_id = e.id AND l.active ORDER BY l.id LIMIT 1) AS claim_status
             {BASE_FROM}
+            {join}
             WHERE {where}
             ORDER BY e.occurred_at DESC
             LIMIT :limit
@@ -190,7 +239,7 @@ def _points(where: str, params: dict) -> list[dict]:
         params,
     ).mappings().all()
 
-    return [
+    features = [
         {
             "type": "Feature",
             "geometry": {"type": "Point", "coordinates": [round(r["lon"], 5), round(r["lat"], 5)]},
@@ -215,10 +264,84 @@ def _points(where: str, params: dict) -> list[dict]:
                 "beneficiary": r["claimed_by"],
                 "claim_id": r["claim_id"],
                 "claim_status": r["claim_status"],
+                **({"synth_id": r["synth_id"]} if r["synth_id"] is not None else {}),
             },
         }
         for r in rows
     ]
+    return features + _report_features(rows)
+
+
+def _report_features(rows) -> list[dict]:
+    """One marker per published report with members in this response, at its display point.
+
+    Emitted only for reports that tagged at least one returned event, so the client can rely on
+    the invariant: a tagged member always has its report marker in the same payload. Properties
+    mirror an /api/synthesis item, so the rail and the map render the same popup.
+    """
+    members: dict[int, list] = defaultdict(list)
+    for r in rows:
+        if r["synth_id"] is not None:
+            members[r["synth_id"]].append(r)
+    if not members:
+        return []
+    reports = db.session.execute(
+        text(
+            """
+            SELECT r.id, r.event_type, r.headline_en, r.summary_en, r.disagreements_en,
+                   r.credibility, r.cred_meta, r.place_name, r.status, r.display_meta,
+                   r.first_reported_at, r.last_reported_at,
+                   ST_X(COALESCE(r.display_geom, r.geom)) AS lon,
+                   ST_Y(COALESCE(r.display_geom, r.geom)) AS lat
+            FROM synthesized_reports r
+            WHERE r.id = ANY(:ids)
+            """
+        ),
+        {"ids": list(members)},
+    ).mappings().all()
+
+    out = []
+    for r in reports:
+        group = members[r["id"]]
+        cred = {"verdict": r["credibility"], **(r["cred_meta"] or {})}
+        out.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point", "coordinates": [round(r["lon"], 5), round(r["lat"], 5)],
+                },
+                "properties": {
+                    "kind": "synthesis",
+                    "synth_id": r["id"],
+                    "event_type": r["event_type"],
+                    "headline": r["headline_en"],
+                    "summary": r["summary_en"],
+                    "disagreements": r["disagreements_en"],
+                    "credibility": cred,
+                    # Flat copies: map style expressions cannot reach into nested objects.
+                    "verdict": r["credibility"],
+                    "sources": cred.get("sources") or len({m["source_name"] for m in group}),
+                    "place": r["place_name"],
+                    "placement": r["display_meta"] or {},
+                    "status": r["status"],
+                    "first_reported_at": r["first_reported_at"].isoformat(),
+                    "last_reported_at": r["last_reported_at"].isoformat(),
+                    # Stacked-marker pagers sort on published_at; a report's time is its latest.
+                    "published_at": r["last_reported_at"].isoformat(),
+                    "member_count": len(group),
+                    # An aggregate is coloured by lean, like a cluster (same damped estimate).
+                    "lean": side_lean(
+                        sum(m["perspective"] == "ukrainian" for m in group),
+                        sum(m["perspective"] == "russian" for m in group),
+                    ),
+                    "lean_beneficiary": side_lean(
+                        sum(m["claimed_by"] == "ua" for m in group),
+                        sum(m["claimed_by"] == "ru" for m in group),
+                    ),
+                },
+            }
+        )
+    return out
 
 
 # Pseudo-count for the lean estimate. A cluster holding a single Russian-perspective report is

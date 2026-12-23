@@ -33,7 +33,8 @@ os.environ.setdefault("LITELLM_API_KEY", "test-key")
 
 TABLES = [
     "synthesis_members", "synthesized_reports",
-    "evidence_links", "frontline_claims", "frontline_snapshots", "upstream_geometries",
+    "evidence_links", "frontline_claims", "frontline_snapshots", "frontline_changes",
+    "upstream_geometries",
     "extracted_events", "news_items", "sources", "gazetteer", "blackout_zones",
     "notifications", "audit_log", "admin_users",
 ]

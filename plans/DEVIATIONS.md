@@ -91,6 +91,18 @@ capital. An oblast hint is applied **in SQL** rather than to an already-truncate
 so the right settlement cannot be cut off before the filter runs. `GAZETTEER_MIN_SIMILARITY`
 keeps its 0.55 default and now means "word similarity".
 
+**Ties are settled by context, not population alone** (`place_events`). Population only decides
+outright for a real town (≥1,000 people and 10× every rival). Otherwise the matcher weighs where the
+article puts the place: front event types (`frontline_advance`, `frontline_claim`, `shelling`)
+prefer the reading nearest the edge of Russian-held territory at the event's time, and places
+named in the same sentence anchor each other. If every reading in the hinted oblast of a front event
+lies more than 25 km inside Russian-held territory, the bordering oblasts are searched too
+(`resolution: "neighbour"`). Compound names (Куп'янськ-Вузловий) never capture the plain name. The
+pick and its evidence are recorded in `geo_meta` (`basis`, `line_km`, `anchor_km`). Measured on
+2026-10-13: the population tie-break had put a General Staff "attack towards Тернове" 52 km into
+the occupied rear instead of on the frontline Тернове one oblast over. `scripts/regeocode.py`
+re-applied the matcher to existing events (473 moved, median 65 km).
+
 ## 6. Alternate-name variants are selected by relevance, not arrival order
 
 Well-known cities carry hundreds of GeoNames alternates, so the per-settlement variant list must be

@@ -15,7 +15,11 @@ LOGIN_WINDOW_S = 60
 
 
 def _rate_limited() -> bool:
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
+    # CF-Connecting-IP is set by Cloudflare and cannot be forged through the tunnel. The first
+    # X-Forwarded-For entry can: a client sends its own and gets a fresh bucket per attempt.
+    # Off Cloudflare, the last entry is the one our nginx appended.
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+    ip = request.headers.get("CF-Connecting-IP") or forwarded or request.remote_addr or "unknown"
     key = f"ratelimit:login:{ip}"
     try:
         count = redis_client.incr(key)

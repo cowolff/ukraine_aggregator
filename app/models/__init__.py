@@ -16,11 +16,13 @@ from app.models.events import (  # noqa: F401
     ExtractedEvent,
 )
 from app.models.frontline import (  # noqa: F401
+    CHANGE_SIDES,
     CLAIM_DIRECTIONS,
     CLAIM_STATUSES,
     EVIDENCE_ROLES,
     SNAPSHOT_LAYERS,
     EvidenceLink,
+    FrontlineChange,
     FrontlineClaim,
     FrontlineSnapshot,
     UpstreamGeometry,
@@ -38,7 +40,7 @@ from app.models.synthesis import (  # noqa: F401
 
 __all__ = [
     "AdminUser", "AuditLog", "BlackoutZone", "Notification", "ExtractedEvent",
-    "EvidenceLink", "FrontlineClaim", "FrontlineSnapshot", "UpstreamGeometry",
+    "EvidenceLink", "FrontlineChange", "FrontlineClaim", "FrontlineSnapshot", "UpstreamGeometry",
     "GazetteerEntry", "NewsItem", "Source", "content_hash",
     "SynthesizedReport", "SynthesisMember",
     "PERSPECTIVES", "SOURCE_TYPES", "EVENT_TYPES", "EVENT_GLYPHS", "FRONTLINE_EVENT_TYPES",

@@ -1,7 +1,8 @@
 """Cross-source synthesis: clustering, credibility and arming (plans/SYNTHESIS.md).
 
 The clustering mirrors the rules engine's incremental idiom (`nearby_claim`): each new placed
-event either *joins* the nearest open report of its type within SYNTH_JOIN_KM or *founds* one.
+event either *joins* the nearest open report of its type family within SYNTH_JOIN_KM or *founds*
+one; a report never spans more than SYNTH_MAX_SPAN_HOURS (plans/INSIGHT_CONTEXT.md §4).
 Founding is silent — nothing renders until the cluster crosses SYNTH_MIN_SOURCES distinct
 sources, which arms the LLM synthesis stage.
 
@@ -27,6 +28,60 @@ from app.services.rules import PERSPECTIVE_CLASS, is_digest
 # geolocation is the claims machinery's business, and a debunk with nothing to debunk is noise.
 EVIDENCE_ONLY_TYPES = ("geolocation_proof", "debunk")
 
+# Event types that describe one kind of incident and cluster together. Extraction labels the same
+# strike `deep_strike` in some outlets and `shelling` in others; splitting by label synthesized it
+# twice (plans/INSIGHT_CONTEXT.md §4.2).
+TYPE_FAMILIES = (("deep_strike", "shelling"),)
+
+
+def cluster_types(event_type: str) -> list[str]:
+    """The report types an event of this type may join."""
+    for family in TYPE_FAMILIES:
+        if event_type in family:
+            return list(family)
+    return [event_type]
+
+# The map draws a report at its most precisely located member (plans/INSIGHT_CONTEXT.md §5.3):
+# explicit coordinates first, then confident gazetteer matches with the smallest place first (a
+# district or village point is tighter than a city centre), then the rest. Ties go to the more
+# reliable source, then to the point most members share. Members all lie within the join radius,
+# so a mismatched place far away can never win. Migration 0012's backfill repeats this ranking.
+DISPLAY_POINT_SQL = """
+    SELECT e.id AS event_id, e.coord_source, ST_AsEWKT(e.geom) AS point,
+           COALESCE(g.name_en, e.place_name_raw) AS place, s.name AS source_name
+    FROM synthesis_members m
+    JOIN extracted_events e ON e.id = m.event_id
+    JOIN news_items n ON n.id = e.news_item_id
+    JOIN sources s ON s.id = n.source_id
+    LEFT JOIN gazetteer g ON g.id = e.gazetteer_id
+    WHERE m.report_id = :rid AND e.geom IS NOT NULL AND e.visible AND e.event_type <> 'debunk'
+    ORDER BY CASE WHEN e.coord_source = 'explicit_coords' THEN 0
+                  WHEN e.geo_meta->>'resolution' = 'hinted' THEN 1
+                  ELSE 2 END,
+             g.population NULLS LAST,
+             s.reliability_tier,
+             count(*) OVER (PARTITION BY round(ST_X(e.geom)::numeric, 4),
+                                         round(ST_Y(e.geom)::numeric, 4)) DESC,
+             e.id
+    LIMIT 1
+"""
+
+
+def served_report_clause(alias: str = "r") -> str:
+    """SQL for "this report is published": visible, with a synthesis text, and neither its map
+    point nor its centroid inside an active blackout zone.
+
+    A text rather than llm_status = 'done': a report being re-synthesized keeps its previous
+    text, and must not drop off the rail (or hand its markers back to the map) for the minutes
+    the refresh is queued. /api/synthesis and /api/events share this, so rail and map agree.
+    """
+    return (
+        f"{alias}.visible AND {alias}.headline_en IS NOT NULL AND NOT EXISTS ("
+        f"SELECT 1 FROM blackout_zones b WHERE b.active AND (ST_Intersects(b.geom, {alias}.geom)"
+        f" OR ST_Intersects(b.geom, COALESCE({alias}.display_geom, {alias}.geom))))"
+    )
+
+
 # Closed reports that never armed are singleton/duo clusters that never became a story. They are
 # pruned once safely past the candidate window so their events cannot become candidates again.
 PRUNE_AFTER_DAYS = 7
@@ -49,6 +104,10 @@ class ClusterResult:
 
 def _window_minutes() -> int:
     return int(settings.synth_window_hours * 60)
+
+
+def _max_span_minutes() -> int:
+    return int(settings.synth_max_span_hours * 60)
 
 
 # --------------------------------------------------------------------------------------------
@@ -210,9 +269,16 @@ def _distinct_place_counts(news_item_ids: list[int]) -> dict[int, int]:
 
 
 def _joinable_report_id(event: ExtractedEvent) -> int | None:
-    """Nearest open report the event may join: same type (evidence-only types join any type),
-    within SYNTH_JOIN_KM, and inside the report's join window."""
-    type_clause = "" if event.event_type in EVIDENCE_ONLY_TYPES else "AND r.event_type = e.event_type"
+    """Nearest open report the event may join: same type family (evidence-only types join any
+    type), within SYNTH_JOIN_KM, inside the report's join window, and without stretching the
+    report past SYNTH_MAX_SPAN_HOURS.
+
+    Members are mostly geocoded to a city centre, so several open reports can sit at distance 0;
+    the tie goes to the report whose time window is closest to the event.
+    """
+    type_clause = (
+        "" if event.event_type in EVIDENCE_ONLY_TYPES else "AND r.event_type = ANY(:types)"
+    )
     row = db.session.execute(
         text(
             f"""
@@ -224,14 +290,20 @@ def _joinable_report_id(event: ExtractedEvent) -> int | None:
               AND ST_DWithin(r.geom::geography, e.geom::geography, :radius)
               AND e.occurred_at >= r.first_reported_at - make_interval(mins => :win)
               AND e.occurred_at <= r.last_reported_at + make_interval(mins => :win)
-            ORDER BY ST_Distance(r.geom::geography, e.geom::geography)
+              AND GREATEST(r.last_reported_at, e.occurred_at)
+                  - LEAST(r.first_reported_at, e.occurred_at) <= make_interval(mins => :span)
+            ORDER BY ST_Distance(r.geom::geography, e.geom::geography),
+                     GREATEST(r.first_reported_at - e.occurred_at,
+                              e.occurred_at - r.last_reported_at, interval '0')
             LIMIT 1
             """
         ),
         {
             "eid": event.id,
+            "types": cluster_types(event.event_type),
             "radius": settings.synth_join_km * 1000.0,
             "win": _window_minutes(),
+            "span": _max_span_minutes(),
         },
     ).first()
     return row.id if row else None
@@ -286,6 +358,19 @@ def _recompute(report_id: int, now: dt.datetime, debunk_joined: bool, result: Cl
         {"rid": report_id},
     ).first()
 
+    type_counts = db.session.execute(
+        text(
+            """
+            SELECT e.event_type, count(*) AS n
+            FROM synthesis_members m
+            JOIN extracted_events e ON e.id = m.event_id
+            WHERE m.report_id = :rid AND e.event_type <> ALL(:evidence)
+            GROUP BY 1
+            """
+        ),
+        {"rid": report_id, "evidence": list(EVIDENCE_ONLY_TYPES)},
+    ).all()
+
     report.member_count = int(stats.member_count)
     report.first_reported_at = stats.first_at
     report.last_reported_at = stats.last_at
@@ -293,6 +378,22 @@ def _recompute(report_id: int, now: dt.datetime, debunk_joined: bool, result: Cl
     if place:
         report.place_name = place.name
         report.gazetteer_id = place.gazetteer_id
+    if type_counts:
+        # A family report takes its members' majority type; a tie keeps the current type so the
+        # label does not flip back and forth between passes.
+        top = max(r.n for r in type_counts)
+        leaders = sorted(r.event_type for r in type_counts if r.n == top)
+        if report.event_type not in leaders:
+            report.event_type = leaders[0]
+    display = db.session.execute(text(DISPLAY_POINT_SQL), {"rid": report_id}).first()
+    if display:
+        report.display_geom = display.point
+        report.display_meta = {
+            "event_id": display.event_id,
+            "precision": "explicit" if display.coord_source == "explicit_coords" else "gazetteer",
+            "place": display.place,
+            "source": display.source_name,
+        }
     report.updated_at = now
 
     verdict, meta = compute_credibility(_member_sources(report_id))
@@ -352,12 +453,21 @@ def cluster_events(limit: int = 500) -> ClusterResult:
             result.founded += 1
         else:
             result.joined += 1
+            # Widen the window now, not only in the end-of-pass recompute: the next event's join
+            # probe checks the span cap against these columns.
+            report = db.session.get(SynthesizedReport, report_id)
+            report.first_reported_at = min(report.first_reported_at, event.occurred_at)
+            report.last_reported_at = max(report.last_reported_at, event.occurred_at)
         db.session.add(SynthesisMember(report_id=report_id, event_id=event.id))
         db.session.flush()
         touched[report_id] = touched.get(report_id, False) or event.event_type == "debunk"
 
     for report_id, debunk_joined in touched.items():
         _recompute(report_id, now, debunk_joined, result)
+    # A published report's new members change which markers the map collapses.
+    served_touched = any(
+        db.session.get(SynthesizedReport, report_id).headline_en for report_id in touched
+    )
 
     _prune(now, result)
     db.session.commit()
@@ -365,6 +475,8 @@ def cluster_events(limit: int = 500) -> ClusterResult:
     if result.closed or touched:
         # `status` and the credibility badge are part of the public payload.
         invalidate("api:synthesis")
+    if served_touched:
+        invalidate("api:events")
     if result.founded or result.joined or result.armed or result.refreshed:
         log.info("synthesis clustering %s", result.as_dict())
     return result

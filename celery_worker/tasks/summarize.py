@@ -26,6 +26,7 @@ from celery_worker.context import with_app_context
 # More generous than translation's cap: a faithful summary needs the item's substance
 # (fit_batch trims further when the batch would not fit the context window).
 MAX_BODY_CHARS = 3000
+MAX_ATTEMPTS = 3
 
 # Half the shared batch size: summaries are the *output*, and a full batch of multi-location
 # items times 3-5 sentences each would press against LLM_MAX_TOKENS — a completion cut off at
@@ -52,10 +53,11 @@ def _claim(item_ids: list[int] | None) -> tuple[list[NewsItem], int]:
         id_query = (
             id_query.where(
                 NewsItem.summary_status.in_(("pending", "failed")),
+                NewsItem.summary_attempts < MAX_ATTEMPTS,
                 # Wait for extraction to settle so the location list is the map's location list.
                 NewsItem.llm_status.not_in(("pending", "processing")),
             )
-            .order_by(NewsItem.id.desc())
+            .order_by(NewsItem.summary_attempts, NewsItem.id.desc())
             .limit(_batch_size() * 3)
         )
     claimed = db.session.execute(id_query).scalars().all()
@@ -64,7 +66,9 @@ def _claim(item_ids: list[int] | None) -> tuple[list[NewsItem], int]:
 
     rows = (
         db.session.execute(
-            select(NewsItem).where(NewsItem.id.in_(claimed)).order_by(NewsItem.id.desc())
+            select(NewsItem)
+            .where(NewsItem.id.in_(claimed))
+            .order_by(NewsItem.summary_attempts, NewsItem.id.desc())
         )
         .scalars()
         .all()
@@ -141,11 +145,19 @@ def summarize_batch(item_ids: list[int] | None = None) -> dict:
     try:
         results = llm.summarize_batch(payload)
     except Exception as exc:
+        # Same policy as extraction: attempts retire poison items, outages spend nothing.
+        transient = llm.is_transient(exc)
         for item in batch:
-            item.summary_status = "pending"
+            if transient:
+                item.summary_status = "pending"
+            else:
+                item.summary_attempts += 1
+                item.summary_status = "failed" if item.summary_attempts >= MAX_ATTEMPTS else "pending"
             item.summary_claimed_at = None
         db.session.commit()
-        log.warning("summary batch failed: %s: %s", type(exc).__name__, exc)
+        log.warning("summary batch failed%s: %s: %s",
+                    " (transient, no attempt spent)" if transient else "",
+                    type(exc).__name__, exc)
         return {"batch": len(batch), "error": str(exc)[:200], "skipped": skipped}
 
     summarized = failed = placed = 0
@@ -153,7 +165,8 @@ def summarize_batch(item_ids: list[int] | None = None) -> dict:
         result = results.get(idx)
         summary = (result or {}).get("summary")
         if not isinstance(summary, str) or not summary.strip():
-            item.summary_status = "failed"
+            item.summary_attempts += 1
+            item.summary_status = "failed" if item.summary_attempts >= MAX_ATTEMPTS else "pending"
             item.summary_claimed_at = None
             failed += 1
             continue

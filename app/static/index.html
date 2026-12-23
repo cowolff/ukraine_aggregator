@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+<meta name="robots" content="noindex, nofollow, noarchive">
 <title>Ukraine Frontline Aggregator</title>
 <meta name="description" content="Live frontline, grey zone and geolocated war reporting from
   Ukrainian, Russian, Western and neutral sources — every item labelled with its perspective.">
@@ -65,6 +66,12 @@
           <legend>Layers</legend>
           <label class="check"><input type="checkbox" id="layer-ru" checked> Russian control</label>
           <label class="check"><input type="checkbox" id="layer-grey" checked> Grey zone</label>
+          <label class="check" id="layer-movement-row" hidden><input type="checkbox"
+            id="layer-movement" checked> <span id="layer-movement-label">Front movement</span></label>
+          <label class="check"><input type="checkbox" id="merge-syntheses" checked> Merge reports
+            into syntheses</label>
+          <p class="seg-help">Where several sources were merged into one synthesized report, show
+            one ringed marker instead of each report.</p>
         </fieldset>
       </div>
     </aside>

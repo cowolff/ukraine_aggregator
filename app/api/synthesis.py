@@ -4,7 +4,9 @@ A separate endpoint rather than a `placement` variant of /api/news: syntheses ar
 construction (the source threshold), so the rail pins the top-K for the scrubber window instead
 of interleaving them into the news cursor. Windowed on last_reported_at so time travel shows the
 syntheses of that moment. The blackout mask applies like /api/events: a synthesis has a
-geometry, so one whose centroid sits inside an active zone is withheld at publish time.
+geometry, so one whose centroid or map point sits inside an active zone is withheld at publish
+time. "Published" is shared with /api/events (`served_report_clause`), so the rail and the map's
+report markers always agree (plans/INSIGHT_CONTEXT.md §5).
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from app.api import bad_request, bp, cached_json
 from app.api.events import parse_iso
 from app.config import settings
 from app.extensions import db
+from app.services.synthesis import served_report_clause
 
 MAX_LIMIT = 50
 
@@ -38,17 +41,13 @@ def synthesis():
 
 
 def _build(params: dict) -> dict:
-    clauses = ["r.visible", "r.llm_status = 'done'"]
+    # Includes the publish-time blackout mask, same contract as /api/events: ingestion and
+    # clustering keep running behind an active zone; only the rendering is withheld.
+    clauses = [served_report_clause("r")]
     if params["time_from"]:
         clauses.append("r.last_reported_at >= :time_from")
     if params["time_to"]:
         clauses.append("r.last_reported_at <= :time_to")
-    # Publish-time blackout mask, same contract as /api/events: ingestion and clustering keep
-    # running behind an active zone; only the rendering is withheld.
-    clauses.append(
-        "NOT EXISTS (SELECT 1 FROM blackout_zones b "
-        "WHERE b.active AND ST_Intersects(b.geom, r.geom))"
-    )
     where = " AND ".join(clauses)
 
     rows = db.session.execute(
@@ -57,6 +56,8 @@ def _build(params: dict) -> dict:
             SELECT r.id, r.event_type, r.headline_en, r.summary_en, r.disagreements_en,
                    r.credibility, r.cred_meta, r.place_name, r.status,
                    ST_X(r.geom) AS lon, ST_Y(r.geom) AS lat,
+                   ST_X(COALESCE(r.display_geom, r.geom)) AS point_lon,
+                   ST_Y(COALESCE(r.display_geom, r.geom)) AS point_lat, r.display_meta,
                    r.first_reported_at, r.last_reported_at,
                    COALESCE((
                        SELECT json_agg(json_build_object(
@@ -101,6 +102,9 @@ def _build(params: dict) -> dict:
             "credibility": {"verdict": r["credibility"], **(r["cred_meta"] or {})},
             "place": r["place_name"],
             "centroid": [r["lon"], r["lat"]],
+            # Where the map draws the report: its most precisely located member.
+            "point": [r["point_lon"], r["point_lat"]],
+            "placement": r["display_meta"] or {},
             "status": r["status"],
             "first_reported_at": r["first_reported_at"].isoformat(),
             "last_reported_at": r["last_reported_at"].isoformat(),

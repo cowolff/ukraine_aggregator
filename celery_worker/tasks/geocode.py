@@ -8,7 +8,7 @@ from sqlalchemy import select, text
 from app.extensions import db, log
 from app.models import ExtractedEvent
 from app.services.cache import invalidate
-from app.services.geocode import match_place
+from app.services.geocode import geo_meta, place_events
 from celery_worker.celery_app import celery
 from celery_worker.context import with_app_context
 
@@ -31,17 +31,22 @@ def geocode_pending(limit: int = 200) -> dict:
         .all()
     )
     placed = ambiguous = unmatched = foreign = 0
+    domestic = []
     for event in events:
-        raw = event.llm_raw or {}
-        country = raw.get("country")
+        country = (event.llm_raw or {}).get("country")
         if country and country != "ua":
             # The gazetteer holds only Ukrainian settlements, and many names exist on both sides
             # of the border (Pokrovsk, Nikolske...). A place the extractor located in another
             # country must never name-match into Ukraine — it stays a feed-only event.
             foreign += 1
             continue
-        oblast_hint = raw.get("oblast")
-        match = match_place(event.place_name_raw, oblast_hint)
+        domestic.append(event)
+    # Matched per article: places named in the same sentence, and the front line at the event's
+    # time, decide between same-named settlements.
+    matches = place_events(domestic)
+    for event in domestic:
+        oblast_hint = (event.llm_raw or {}).get("oblast")
+        match = matches.get(event.id)
         if match is None:
             unmatched += 1
             continue
@@ -60,13 +65,7 @@ def geocode_pending(limit: int = 200) -> dict:
                 "lat": match.lat,
                 "gid": match.gazetteer_id,
                 "eid": event.id,
-                "meta": json.dumps(
-                    {
-                        "resolution": match.resolution,
-                        "similarity": round(match.similarity, 3),
-                        "hint": oblast_hint,
-                    }
-                ),
+                "meta": json.dumps(geo_meta(match, oblast_hint)),
             },
         )
         placed += 1

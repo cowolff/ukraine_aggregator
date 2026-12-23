@@ -37,6 +37,9 @@ Nothing else moves. The encoding becomes:
 - **Opacity** = confidence (low-confidence extractions stay faint, PLAN §21)
 - **Clusters** stay circles — a cluster aggregates mixed types, so no shape applies; size = count,
   colour = lean, exactly as today
+- **Synthesized reports** (added 2026-10-11, `plans/INSIGHT_CONTEXT.md` §5.5): a white disc
+  ringed in the lean colour with the report's type shape inside; ring size = source count. It
+  replaces its members' markers.
 
 Shape is a colour-independent channel, so this also improves the colourblind story: type no
 longer requires reading the popup, and the legend's "colour is never the only cue" promise now

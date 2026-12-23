@@ -49,6 +49,14 @@ Per item fields:
      "ternopil","khmelnytskyi","chernivtsi","ivano-frankivsk","zakarpattia","crimea",
      "sevastopol" — or null when unsure or the place is outside Ukraine. Use the article's
      context (direction names, nearby settlements) to fill it in whenever possible.
+   * A "direction" (напрямок / направление / axis) in a front summary is NOT an oblast and is
+     often named after a town in a different oblast. Give each place the oblast of the direction
+     whose sentence names it: North-Slobozhanskyi → "sumy"; South-Slobozhanskyi, Kharkiv,
+     Kupiansk, Borova → "kharkiv"; Lyman, Siversk, Sloviansk, Kramatorsk, Kostiantynivka,
+     Toretsk, Pokrovsk, Novopavlivka → "donetsk"; Oleksandrivka → "dnipropetrovsk" (its
+     villages lie where dnipropetrovsk meets donetsk and zaporizhzhia); Huliaipole, Orikhiv,
+     Zaporizhzhia → "zaporizhzhia"; Prydniprovskyi, Kherson → "kherson"; Kursk → "sumy" for
+     Ukrainian border villages, country "ru" for places inside Russia's Kursk region.
 - "claimed_by": "ru","ua" or null — which side the reported gain/position favors
 - "debunk_target": string or null — for debunk items: the settlement/claim/URL being disputed
 - "confidence": 0..1 — your confidence in the extraction (not in the claim's truth)"""
@@ -99,6 +107,8 @@ Rules:
 - Never resolve a numeric disagreement by picking a side or averaging: state the spread in
   "disagreements".
 - A report marked "disputes": true argues the event is fake or misattributed — say so.
+- Write about the given place only. A report's title may also name strikes elsewhere in the same
+  attack wave — leave those out of the headline and summary.
 - Summarise only what the reports themselves say; never add outside knowledge or speculation."""
 
 _RELEVANCE_RE = re.compile("|".join(RELEVANCE_PATTERNS), re.IGNORECASE)
@@ -126,6 +136,14 @@ class LLMError(RuntimeError):
 
 class LLMTransient(LLMError):
     """429 / 5xx / network — worth retrying."""
+
+
+class LLMTruncated(LLMError):
+    """The completion hit LLM_MAX_TOKENS and its JSON is cut off.
+
+    Deterministic for a given batch — resending it unchanged truncates again — but a smaller
+    batch needs less output, so ``_run_batch`` splits instead of retrying.
+    """
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -286,17 +304,37 @@ def _indexed_results(data: dict) -> dict[int, dict]:
     return out
 
 
+def _run_batch(system_prompt: str, items: list[dict]) -> dict[int, dict]:
+    """One batch call, halving the batch whenever the completion is cut off at the token ceiling.
+
+    The input fits the context window (fit_batch), but the *output* budget is fixed, and a batch
+    of long items can need more than LLM_MAX_TOKENS to answer — a full 8-item Cyrillic translation
+    batch runs ~2.5k completion tokens. Resending it unchanged truncates the same way every time,
+    so each half goes on its own. Items keep their echoed idx, so the halves merge without
+    re-keying. A single item that still truncates is a genuine failure and propagates.
+    """
+    try:
+        return _indexed_results(chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": orjson.dumps(items).decode()},
+            ]
+        ))
+    except LLMTruncated:
+        if len(items) < 2:
+            raise
+        bump_stat("llm_batch_splits")
+        mid = len(items) // 2
+        log.info("completion truncated at %d items; splitting %d + %d",
+                 len(items), mid, len(items) - mid)
+        return {**_run_batch(system_prompt, items[:mid]), **_run_batch(system_prompt, items[mid:])}
+
+
 def translate_batch(items: list[dict]) -> dict[int, dict]:
     """Translate a batch. items: [{idx, title, body}] -> {idx: {"title":..., "body":...}}."""
     if not items:
         return {}
-    data = chat_json(
-        [
-            {"role": "system", "content": TRANSLATION_PROMPT},
-            {"role": "user", "content": orjson.dumps(items).decode()},
-        ]
-    )
-    return _indexed_results(data)
+    return _run_batch(TRANSLATION_PROMPT, items)
 
 
 def summarize_batch(items: list[dict]) -> dict[int, dict]:
@@ -308,13 +346,7 @@ def summarize_batch(items: list[dict]) -> dict[int, dict]:
     """
     if not items:
         return {}
-    data = chat_json(
-        [
-            {"role": "system", "content": SUMMARY_PROMPT},
-            {"role": "user", "content": orjson.dumps(items).decode()},
-        ]
-    )
-    return _indexed_results(data)
+    return _run_batch(SUMMARY_PROMPT, items)
 
 
 def synthesize_batch(items: list[dict]) -> dict[int, dict]:
@@ -326,13 +358,7 @@ def synthesize_batch(items: list[dict]) -> dict[int, dict]:
     """
     if not items:
         return {}
-    data = chat_json(
-        [
-            {"role": "system", "content": SYNTHESIS_PROMPT},
-            {"role": "user", "content": orjson.dumps(items).decode()},
-        ]
-    )
-    return _indexed_results(data)
+    return _run_batch(SYNTHESIS_PROMPT, items)
 
 
 def fit_batch_for(items: list[dict], system_prompt: str) -> list[dict]:
@@ -462,7 +488,12 @@ def chat_json(
             f"usage={data.get('usage')}) — raise LLM_MAX_TOKENS if it is 'length'"
         )
     if choice.get("finish_reason") == "length":
-        log.warning("completion hit the token ceiling; JSON may be truncated")
+        try:
+            return parse_json_loose(content)
+        except LLMError as exc:
+            raise LLMTruncated(
+                f"completion hit LLM_MAX_TOKENS={settings.llm_max_tokens}; JSON cut off: {exc}"
+            ) from exc
     return parse_json_loose(content)
 
 
@@ -498,7 +529,7 @@ def extract_batch(items: list[dict]) -> dict[int, dict]:
     """Run one extraction batch and return ``{idx: item_result}``."""
     if not items:
         return {}
-    return _indexed_results(chat_json(build_messages(items)))
+    return _run_batch(SYSTEM_PROMPT, items)
 
 
 def truncate(text_body: str | None) -> str:

@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -24,6 +25,8 @@ CLAIM_DIRECTIONS = ("ru_advance", "ua_advance")
 CLAIM_STATUSES = ("pending", "confirmed", "rejected", "reverted")
 EVIDENCE_ROLES = ("support", "geolocation_proof", "debunk")
 SNAPSHOT_LAYERS = ("ru", "grey")
+# Which side gained the ground: 'ru' = Russian advance, 'ua' = Ukrainian advance.
+CHANGE_SIDES = ("ru", "ua")
 
 
 class FrontlineClaim(db.Model):
@@ -138,3 +141,41 @@ class UpstreamGeometry(db.Model):
     )
     geom = mapped_column(Geometry("MULTIPOLYGON", srid=4326, spatial_index=False), nullable=False)
     meta: Mapped[dict] = mapped_column(JSONType, nullable=False, server_default=text("'{}'"))
+
+
+class FrontlineChange(db.Model):
+    """Ground that changed hands between two consecutive versions of an upstream control map
+    (plans/FRONT_MOVEMENT.md §3) — one row per patch, dated by the version it appeared in.
+
+    Computed once per upstream version, not per snapshot build: the map clusters the patches of
+    a time window into movement arrows at request time, so the window can follow time travel.
+    """
+
+    __tablename__ = "frontline_changes"
+    __table_args__ = (
+        CheckConstraint(f"side IN {CHANGE_SIDES!r}", name="side"),
+        Index("ix_frontline_changes_provider_appeared", "provider", text("appeared_at DESC")),
+        Index("ix_frontline_changes_upstream", "upstream_id"),
+        Index("ix_frontline_changes_geom", "geom", postgresql_using="gist"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    # The newer version, and the one it was compared against.
+    upstream_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("upstream_geometries.id", ondelete="CASCADE"), nullable=False
+    )
+    previous_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("upstream_geometries.id", ondelete="CASCADE"), nullable=False
+    )
+    side: Mapped[str] = mapped_column(Text, nullable=False)
+    geom = mapped_column(Geometry("POLYGON", srid=4326, spatial_index=False), nullable=False)
+    area_km2: Mapped[float] = mapped_column(Float, nullable=False)
+    # Direction of the advance, degrees clockwise from north: from the stretch of the old line
+    # the patch grew from, into the patch. NULL when the patch gives no direction.
+    bearing_deg: Mapped[float | None] = mapped_column(Float)
+    since: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    appeared_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )

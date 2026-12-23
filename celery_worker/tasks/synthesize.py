@@ -78,24 +78,30 @@ def _claim(report_ids: list[int] | None) -> list[SynthesizedReport]:
 
 
 def _member_reports(report_id: int) -> list[dict]:
-    """One prompt entry per distinct member news item, resolved to source metadata."""
+    """One prompt entry per distinct member news item, resolved to source metadata.
+
+    The content is the member events' *location* summary first: an article covering a strike
+    wave across several cities is a member of each city's report, and its item-level summary
+    made every city's synthesis retell the whole wave (plans/INSIGHT_CONTEXT.md §4.1).
+    """
     from sqlalchemy import text
 
     rows = db.session.execute(
         text(
             """
-            SELECT DISTINCT ON (n.id)
-                   n.id AS news_item_id,
+            SELECT n.id AS news_item_id,
                    s.name AS source_name, s.perspective, s.reliability_tier,
                    COALESCE(n.published_at, n.fetched_at) AS published_at,
                    COALESCE(n.title_en, n.title) AS title,
-                   COALESCE(n.summary_en, n.body_en, n.body) AS content,
-                   bool_or(e.event_type = 'debunk') OVER (PARTITION BY n.id) AS disputes
+                   COALESCE(string_agg(DISTINCT e.summary_en, ' '),
+                            n.summary_en, n.body_en, n.body) AS content,
+                   bool_or(e.event_type = 'debunk') AS disputes
             FROM synthesis_members m
             JOIN extracted_events e ON e.id = m.event_id
             JOIN news_items n ON n.id = e.news_item_id
             JOIN sources s ON s.id = n.source_id
             WHERE m.report_id = :rid
+            GROUP BY n.id, s.name, s.perspective, s.reliability_tier
             ORDER BY n.id
             """
         ),
@@ -216,5 +222,7 @@ def synthesize_reports_batch(report_ids: list[int] | None = None) -> dict:
     bump_stat("synthesized_reports", synthesized)
     if synthesized:
         invalidate("api:synthesis")
+        # A newly published report collapses its members' markers (plans/INSIGHT_CONTEXT.md §5).
+        invalidate("api:events")
     log.info("synthesized reports batch=%d ok=%d failed=%d", len(batch), synthesized, failed)
     return {"batch": len(batch), "synthesized": synthesized, "failed": failed}

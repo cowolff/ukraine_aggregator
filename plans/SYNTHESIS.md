@@ -17,6 +17,10 @@ measurements. As-built deltas from the sketch below, all minor:
   ordered feed. One fetch feeds both lists. They step aside when the feed is filtered (search,
   perspective, ★ shortlist) — a cross-source synthesis matches neither a search term nor a
   single perspective.
+- **Revised 2026-10-11** after an audit of the live reports (`plans/INSIGHT_CONTEXT.md` §4):
+  `deep_strike` and `shelling` cluster as one type family, a report spans at most
+  `SYNTH_MAX_SPAN_HOURS` (36 h), and members feed their place-specific summary instead of the
+  article summary. This supersedes §3's strict type isolation and its unbounded sliding window.
 
 ## 1. Goal
 
@@ -292,9 +296,12 @@ masking; refresh hysteresis.
 - **Cross-type merging** (LLM labels one incident `strike` for one outlet, `explosion`-ish
   `shelling` for another → two parallel clusters). V1 accepts the split; a compatibility map
   (`strike`+`shelling`, `advance`+`fighting`) is the obvious v2 once real splits are observed.
+  *Done for `deep_strike`+`shelling` (21 observed splits), `plans/INSIGHT_CONTEXT.md` §4.2.*
 - **Repost chains**: distinct Telegram channels reposting one origin count as distinct sources.
   The perspective-class requirement caps the damage — a single-class tier-3 chain can never rise
   above `unverified`, and no chain reaches `confirmed` alone — but true origin-tracing is out of
   scope.
 - Shortlisting syntheses; showing a synthesis marker on the map itself (the members already mark
   the spot — a second marker double-counts); notification banners for `confirmed` verdicts.
+  *The map marker now exists, as a replacement for the members' markers rather than an
+  addition, so nothing double-counts: `plans/INSIGHT_CONTEXT.md` §5.*

@@ -611,6 +611,7 @@ def synthesis_toggle(report_id: int):
           entity_id=str(report_id), detail={"visible": report.visible})
     db.session.commit()
     invalidate("api:synthesis")
+    invalidate("api:events")  # hiding a report hands its members' markers back to the map
     return redirect(request.referrer or url_for("admin.synthesis_list"))
 
 

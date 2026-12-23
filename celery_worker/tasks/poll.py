@@ -230,7 +230,9 @@ def _apply_story_update(existing: NewsItem, title, body, digest: str, item: dict
     existing.title_en = None
     existing.body_en = None
     existing.translation_status = "pending"
+    existing.translation_attempts = 0
     existing.summary_en = None
     existing.summary_status = "pending"
+    existing.summary_attempts = 0
     db.session.flush()
     log.info("story update: item=%s external_id=%s", existing.id, existing.external_id)

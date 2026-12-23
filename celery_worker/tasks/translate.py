@@ -25,6 +25,13 @@ MAX_ATTEMPTS = 3
 MAX_BODY_CHARS = 1200
 
 
+# Half the shared batch size: a translation's output is as long as its input, and a full batch of
+# 1.2k-char Cyrillic bodies runs ~2.5k completion tokens — past LLM_MAX_TOKENS, truncating the
+# JSON. llm splits a truncated batch anyway; this keeps the first attempt usually fitting.
+def _batch_size() -> int:
+    return max(1, settings.llm_batch_size // 2)
+
+
 def _claim(item_ids: list[int] | None) -> tuple[list[NewsItem], int]:
     """Take ownership of the next items to translate. Mirrors the extraction claim."""
     id_query = select(NewsItem.id).with_for_update(skip_locked=True)
@@ -32,9 +39,12 @@ def _claim(item_ids: list[int] | None) -> tuple[list[NewsItem], int]:
         id_query = id_query.where(NewsItem.id.in_(item_ids))
     else:
         id_query = (
-            id_query.where(NewsItem.translation_status.in_(("pending", "failed")))
-            .order_by(NewsItem.id.desc())
-            .limit(settings.llm_batch_size * 3)
+            id_query.where(
+                NewsItem.translation_status.in_(("pending", "failed")),
+                NewsItem.translation_attempts < MAX_ATTEMPTS,
+            )
+            .order_by(NewsItem.translation_attempts, NewsItem.id.desc())
+            .limit(_batch_size() * 3)
         )
     claimed = db.session.execute(id_query).scalars().all()
     if not claimed:
@@ -45,7 +55,7 @@ def _claim(item_ids: list[int] | None) -> tuple[list[NewsItem], int]:
             select(NewsItem, Source.meta)
             .join(Source, Source.id == NewsItem.source_id)
             .where(NewsItem.id.in_(claimed))
-            .order_by(NewsItem.id.desc())
+            .order_by(NewsItem.translation_attempts, NewsItem.id.desc())
         )
         .all()
     )
@@ -68,7 +78,7 @@ def _claim(item_ids: list[int] | None) -> tuple[list[NewsItem], int]:
             item.translation_status = "skipped"
             skipped += 1
 
-    batch = candidates[: settings.llm_batch_size]
+    batch = candidates[: _batch_size()]
     claimed_at = dt.datetime.now(dt.timezone.utc)
     for item in batch:
         item.translation_status = "processing"
@@ -105,11 +115,21 @@ def translate_batch(item_ids: list[int] | None = None) -> dict:
     try:
         results = llm.translate_batch(payload)
     except Exception as exc:
+        # Same policy as extraction: attempts retire poison items, outages spend nothing.
+        transient = llm.is_transient(exc)
         for item in batch:
-            item.translation_status = "pending"
+            if transient:
+                item.translation_status = "pending"
+            else:
+                item.translation_attempts += 1
+                item.translation_status = (
+                    "failed" if item.translation_attempts >= MAX_ATTEMPTS else "pending"
+                )
             item.translation_claimed_at = None
         db.session.commit()
-        log.warning("translation batch failed: %s: %s", type(exc).__name__, exc)
+        log.warning("translation batch failed%s: %s: %s",
+                    " (transient, no attempt spent)" if transient else "",
+                    type(exc).__name__, exc)
         return {"batch": len(batch), "error": str(exc)[:200], "skipped": skipped}
 
     translated = failed = 0
@@ -118,7 +138,10 @@ def translate_batch(item_ids: list[int] | None = None) -> dict:
         title_en = (result or {}).get("title")
         body_en = (result or {}).get("body")
         if not isinstance(title_en, str) and not isinstance(body_en, str):
-            item.translation_status = "failed"
+            item.translation_attempts += 1
+            item.translation_status = (
+                "failed" if item.translation_attempts >= MAX_ATTEMPTS else "pending"
+            )
             item.translation_claimed_at = None
             failed += 1
             continue

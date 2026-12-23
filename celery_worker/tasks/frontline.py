@@ -9,6 +9,7 @@ from app.config import settings
 from app.extensions import db, log
 from app.models import ExtractedEvent, NewsItem, Source, content_hash
 from app.services.cache import bump_stat, frontline_is_dirty, invalidate, mark_frontline_dirty
+from app.services.front_movement import compute_missing_changes
 from app.services.frontline import build, latest_upstream, store_upstream
 from celery_worker.adapters import deepstate, geoconfirmed, isw_arcgis, warspotting
 from celery_worker.celery_app import celery
@@ -18,11 +19,20 @@ from celery_worker.context import with_app_context
 @celery.task(name="tasks.rebuild_frontline")
 @with_app_context
 def rebuild_frontline(force: bool = False) -> dict:
+    # Before the dirty check, every tick: diffing new DeepState versions for the movement arrows
+    # must not wait for a rebuild, and after a deploy nothing is dirty (plans/FRONT_MOVEMENT.md).
+    # A failure there is logged, never allowed to block the frontline itself.
+    try:
+        changes = compute_missing_changes()
+    except Exception as exc:
+        db.session.rollback()
+        log.error("front movement diff failed: %s: %s", type(exc).__name__, exc)
+        changes = {"error": str(exc)[:200]}
     if not force and not frontline_is_dirty():
-        return {"status": "clean"}
+        return {"status": "clean", "changes": changes}
     result = build(force=force)
     log.info("rebuild_frontline %s", result)
-    return result
+    return {**result, "changes": changes}
 
 
 @celery.task(name="tasks.pull_deepstate")
@@ -79,7 +89,63 @@ def pull_deepstate() -> dict:
 @celery.task(name="tasks.pull_isw")
 @with_app_context
 def pull_isw() -> dict:
+    """ISW assessed control: the web map behind ISW's own interactive map first, the hosted
+    feature service as fallback (plans/FRONT_MOVEMENT.md §2).
+
+    The web map's modification time is the cheap change check, so the 4 MB item is downloaded
+    only when ISW has saved it again; a re-save with identical polygons stores nothing.
+    """
     source = _api_source("isw")
+    known = dict(source.meta or {}) if source else {}
+    try:
+        item = isw_arcgis.find_webmap(known.get("webmap_id"))
+        previous = latest_upstream("isw")
+        if (previous is not None and (previous.meta or {}).get("source") == "webmap"
+                and known.get("webmap_modified") == item["modified"]):
+            _ok(source)
+            return {"status": "unchanged", "source": "webmap", "webmap_modified": item["modified"]}
+        data = isw_arcgis.fetch_webmap(item)
+    except Exception as exc:
+        log.warning("isw web map unavailable, falling back to the hosted service: %s: %s",
+                    type(exc).__name__, exc)
+        return _pull_isw_service(source)
+
+    try:
+        stored = _store_isw_layer("isw", data["control"], data, item,
+                                  plausible_km2=(deepstate.OCCUPIED_MIN_KM2,
+                                                 deepstate.OCCUPIED_MAX_KM2))
+    except ValueError as exc:
+        # Implausible total: keep the last good assessment rather than store a broken one.
+        _fail(source, exc)
+        return {"error": str(exc)[:200]}
+    if data["advances"]:
+        stored = _store_isw_layer("isw_advances", data["advances"], data, item) or stored
+    if source:
+        source.meta = {**known, "webmap_id": item["id"], "webmap_modified": item["modified"],
+                       "last_pub_date": data["pub_date"]}
+    _ok(source)
+    if stored:
+        mark_frontline_dirty()
+    return {"status": "stored" if stored else "unchanged", "source": "webmap",
+            "pub_date": data["pub_date"], "polygons": data["meta"]["polygons"]}
+
+
+def _store_isw_layer(provider: str, layer: dict, data: dict, item: dict,
+                     plausible_km2: tuple[float, float] | None = None) -> bool:
+    """Store one web map layer unless its polygons are unchanged; True when stored."""
+    previous = latest_upstream(provider)
+    if previous is not None and (previous.meta or {}).get("content_hash") == layer["hash"]:
+        return False
+    store_upstream(
+        provider, layer["geometries"], f"wm-{item['modified']}",
+        {**data["meta"], "content_hash": layer["hash"], "pub_date": data["pub_date"]},
+        plausible_km2=plausible_km2, valid_at=data["valid_at"],
+    )
+    return True
+
+
+def _pull_isw_service(source: Source | None) -> dict:
+    """The hosted feature service: frozen since 2026-09-29, kept as the fallback path."""
     service = (source.meta or {}).get("service") if source else None
     try:
         edit_date, geometries, meta = isw_arcgis.fetch_control(service)
@@ -87,12 +153,17 @@ def pull_isw() -> dict:
         _fail(source, exc)
         return {"error": str(exc)[:200]}
 
+    # Dated by the service's own edit time, and stored only when newer than what we hold: while
+    # the web map is briefly unreachable, the frozen service must not roll ISW back two weeks.
+    edited = (dt.datetime.fromtimestamp(int(edit_date) / 1000, dt.timezone.utc)
+              if edit_date and str(edit_date).isdigit() else None)
     previous = latest_upstream("isw")
-    if previous and previous.upstream_version == edit_date:
+    if previous and (previous.upstream_version == edit_date
+                     or edited is None or previous.valid_at >= edited):
         _ok(source)
         return {"status": "unchanged", "edit_date": edit_date}
 
-    store_upstream("isw", geometries, edit_date, meta)
+    store_upstream("isw", geometries, edit_date, meta, valid_at=edited)
     if source:
         source.meta = {**(source.meta or {}), "service": meta["service"], "last_editdate": edit_date}
     _ok(source)
