@@ -85,9 +85,9 @@ def fetch(url: str, *, etag: str | None = None, last_modified: str | None = None
 
 
 def fetch_json(url: str) -> object:
-    import orjson
+    from app import jsonutil
 
-    return orjson.loads(fetch(url).body)
+    return jsonutil.loads(fetch(url).body)
 
 
 def stream_to_file(url: str, path: str) -> int:

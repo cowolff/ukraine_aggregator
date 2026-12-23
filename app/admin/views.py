@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import datetime as dt
 
-import orjson
 from flask import abort, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 from sqlalchemy import select, text
 
+from app import jsonutil
 from app.admin import bp
 from app.admin.forms import BlackoutForm, EventLocationForm, NotificationForm, SourceForm
 from app.extensions import db
@@ -96,13 +96,13 @@ def source_edit(source_id: int | None = None):
         abort(404)
     form = SourceForm(obj=source)
     if source and request.method == "GET":
-        form.meta_json.data = orjson.dumps(source.meta or {}).decode()
+        form.meta_json.data = jsonutil.dumps(source.meta or {}).decode()
     if form.validate_on_submit():
         try:
-            meta = orjson.loads(form.meta_json.data) if (form.meta_json.data or "").strip() else {}
+            meta = jsonutil.loads(form.meta_json.data) if (form.meta_json.data or "").strip() else {}
             if not isinstance(meta, dict):
                 raise ValueError("meta must be a JSON object")
-        except (orjson.JSONDecodeError, ValueError) as exc:
+        except (jsonutil.JSONDecodeError, ValueError) as exc:
             flash(f"Meta JSON invalid: {exc}", "error")
             return render_template("source_form.html", form=form, source=source)
         if source is None:
@@ -514,12 +514,12 @@ def blackout_create():
         flash("Name and polygon are required.", "error")
         return redirect(url_for("admin.blackouts_list"))
     try:
-        geometry = orjson.loads(form.geojson.data)
+        geometry = jsonutil.loads(form.geojson.data)
         if geometry.get("type") == "Feature":
             geometry = geometry["geometry"]
         if geometry.get("type") != "Polygon":
             raise ValueError("geometry must be a Polygon")
-    except (orjson.JSONDecodeError, KeyError, ValueError, AttributeError) as exc:
+    except (jsonutil.JSONDecodeError, KeyError, ValueError, AttributeError) as exc:
         flash(f"Invalid GeoJSON: {exc}", "error")
         return redirect(url_for("admin.blackouts_list"))
 
@@ -532,7 +532,7 @@ def blackout_create():
         {
             "name": form.name.data,
             "reason": form.reason.data,
-            "geojson": orjson.dumps(geometry).decode(),
+            "geojson": jsonutil.dumps(geometry).decode(),
             "active": bool(form.active.data),
             "actor": current_actor(),
         },

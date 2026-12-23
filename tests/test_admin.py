@@ -1,9 +1,9 @@
 """Admin auth, CRUD, audit trail and blackout drawing (PLAN §17)."""
 from __future__ import annotations
 
-import orjson
 from sqlalchemy import text
 
+from app import jsonutil
 from app.extensions import db
 from app.models import AdminUser, BlackoutZone, Notification, Source
 
@@ -394,7 +394,7 @@ class TestBlackouts:
         login(client)
         client.post(
             "/admin/blackouts",
-            data={"name": "Zone A", "reason": "opsec", "geojson": orjson.dumps(self.POLYGON).decode(),
+            data={"name": "Zone A", "reason": "opsec", "geojson": jsonutil.dumps(self.POLYGON).decode(),
                   "active": "y"},
         )
         zone = db.session.execute(db.select(BlackoutZone)).scalar_one()
@@ -415,7 +415,7 @@ class TestBlackouts:
         feature = {"type": "Feature", "properties": {}, "geometry": self.POLYGON}
         client.post(
             "/admin/blackouts",
-            data={"name": "Wrapped", "geojson": orjson.dumps(feature).decode(), "active": "y"},
+            data={"name": "Wrapped", "geojson": jsonutil.dumps(feature).decode(), "active": "y"},
         )
         assert db.session.execute(db.select(BlackoutZone)).scalar_one().name == "Wrapped"
 
@@ -425,7 +425,7 @@ class TestBlackouts:
         client.post(
             "/admin/blackouts",
             data={"name": "Point zone",
-                  "geojson": orjson.dumps({"type": "Point", "coordinates": [37, 48]}).decode()},
+                  "geojson": jsonutil.dumps({"type": "Point", "coordinates": [37, 48]}).decode()},
         )
         assert db.session.execute(db.select(BlackoutZone)).first() is None
 

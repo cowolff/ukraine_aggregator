@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 
-import orjson
 import pytest
 
+from app import jsonutil
 from app.extensions import db
 from app.models import UpstreamGeometry
 from app.services.frontline import build, store_upstream
@@ -53,7 +53,7 @@ class TestEsriRings:
 
 class TestWebmapAdapter:
     def test_extracts_control_and_advances(self, monkeypatch):
-        body = orjson.dumps(webmap())
+        body = jsonutil.dumps(webmap())
         monkeypatch.setattr(isw_arcgis, "fetch", lambda url, **kw: Fetched(200, body))
         data = isw_arcgis.fetch_webmap({"id": "abc", "modified": 1791661500000})
         assert data["pub_date"] == "2026-10-10"
@@ -62,7 +62,7 @@ class TestWebmapAdapter:
         assert data["advances"] and data["advances"]["hash"] != data["control"]["hash"]
 
     def test_a_missing_control_layer_is_an_error(self, monkeypatch):
-        body = orjson.dumps({"operationalLayers": []})
+        body = jsonutil.dumps({"operationalLayers": []})
         monkeypatch.setattr(isw_arcgis, "fetch", lambda url, **kw: Fetched(200, body))
         with pytest.raises(FetchError, match="no layer titled"):
             isw_arcgis.fetch_webmap({"id": "abc", "modified": 1})
@@ -72,7 +72,7 @@ class TestWebmapAdapter:
             {"id": "story", "type": "StoryMap", "title": isw_arcgis.WEBMAP_TITLE, "modified": 9},
             {"id": "new-map", "type": "Web Map", "title": isw_arcgis.WEBMAP_TITLE, "modified": 7},
         ]}
-        monkeypatch.setattr(isw_arcgis, "fetch", lambda url, **kw: Fetched(200, orjson.dumps(results)))
+        monkeypatch.setattr(isw_arcgis, "fetch", lambda url, **kw: Fetched(200, jsonutil.dumps(results)))
         assert isw_arcgis.find_webmap() == {"id": "new-map", "modified": 7}
 
     def test_falls_back_to_the_known_item_when_search_fails(self, monkeypatch):
@@ -80,7 +80,7 @@ class TestWebmapAdapter:
             if "/search?" in url:
                 raise FetchError("search down")
             assert isw_arcgis.WEBMAP_ID in url
-            return Fetched(200, orjson.dumps({"id": isw_arcgis.WEBMAP_ID, "modified": 5}))
+            return Fetched(200, jsonutil.dumps({"id": isw_arcgis.WEBMAP_ID, "modified": 5}))
 
         monkeypatch.setattr(isw_arcgis, "fetch", fake)
         assert isw_arcgis.find_webmap()["id"] == isw_arcgis.WEBMAP_ID
@@ -94,7 +94,7 @@ class TestPullIsw:
     def _stub(self, monkeypatch, modified=1791661500000, rings=None):
         """The web map item at `modified`; counts downloads of its 4 MB data."""
         calls = {"downloads": 0}
-        body = orjson.dumps(webmap(rings))
+        body = jsonutil.dumps(webmap(rings))
         monkeypatch.setattr(isw_arcgis, "find_webmap",
                             lambda preferred=None: {"id": "wm", "modified": modified})
 

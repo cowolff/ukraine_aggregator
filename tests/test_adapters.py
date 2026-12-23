@@ -4,9 +4,9 @@ from __future__ import annotations
 import datetime as dt
 import re
 
-import orjson
 import pytest
 
+from app import jsonutil
 from celery_worker.adapters import deepstate, geoconfirmed, isw_arcgis, rss, telegram_web, warspotting
 from tests.conftest import FIXTURES
 
@@ -84,7 +84,7 @@ def test_deepstate_classifies_by_status_token():
     by ~2.6×: it folds in liberated territory and DeepState's commentary polygons for Karelia,
     Transnistria and friends.
     """
-    payload = orjson.loads((FIXTURES / "deepstate_last.json").read_bytes())
+    payload = jsonutil.loads((FIXTURES / "deepstate_last.json").read_bytes())
     result = deepstate.classify(payload["map"])
 
     # status.occupied + territories.crimea + territories.ordlo
@@ -98,7 +98,7 @@ def test_deepstate_classifies_by_status_token():
 
 
 def test_deepstate_liberated_areas_are_never_occupied():
-    payload = orjson.loads((FIXTURES / "deepstate_last.json").read_bytes())
+    payload = jsonutil.loads((FIXTURES / "deepstate_last.json").read_bytes())
     occupied = deepstate.polygon_geometries(payload["map"])
     grey = deepstate.classify(payload["map"])["grey"]
     assert len(occupied) == 3
@@ -106,7 +106,7 @@ def test_deepstate_liberated_areas_are_never_occupied():
 
 
 def test_deepstate_strips_the_z_ordinate():
-    payload = orjson.loads((FIXTURES / "deepstate_last.json").read_bytes())
+    payload = jsonutil.loads((FIXTURES / "deepstate_last.json").read_bytes())
     for geometry in deepstate.polygon_geometries(payload["map"]):
         assert geometry["type"] in ("Polygon", "MultiPolygon")
         ring = (
@@ -161,7 +161,7 @@ def test_deepstate_fetch_raises_when_no_occupied_polygons_match(monkeypatch):
     """An upstream token rename must fail loudly, not silently empty the map."""
     from celery_worker.adapters.http import Fetched
 
-    body = orjson.dumps({
+    body = jsonutil.dumps({
         "id": 1,
         "map": {"type": "FeatureCollection", "features": [
             {"properties": {"name": "renamed /// geoJSON.status.somethingelse"},
@@ -175,7 +175,7 @@ def test_deepstate_fetch_raises_when_no_occupied_polygons_match(monkeypatch):
 
 
 def test_isw_geojson_polygons():
-    payload = orjson.loads((FIXTURES / "isw_control.geojson").read_bytes())
+    payload = jsonutil.loads((FIXTURES / "isw_control.geojson").read_bytes())
     geometries = isw_arcgis.polygon_geometries(payload)
     assert geometries
     assert all(g["type"] in ("Polygon", "MultiPolygon") for g in geometries)
@@ -183,7 +183,7 @@ def test_isw_geojson_polygons():
 
 def test_warspotting_maps_geo_string_to_coordinates():
     # Roughly half of WarSpotting's records carry no `geo` at all; those are dropped, not faked.
-    payload = orjson.loads((FIXTURES / "warspotting_recent.json").read_bytes())
+    payload = jsonutil.loads((FIXTURES / "warspotting_recent.json").read_bytes())
     raw = payload["losses"]
     items = [i for i in (warspotting.to_item(loss, "russia") for loss in raw) if i]
     assert items

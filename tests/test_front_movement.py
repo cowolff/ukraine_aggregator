@@ -32,13 +32,13 @@ def version(geoms: list[dict], days_ago: float, name: str, provider: str = "deep
 
 def held_minus(notch: dict) -> dict:
     """HELD with a notch cut out, as one GeoJSON polygon (PostGIS does the cut)."""
-    import orjson
+    from app import jsonutil
 
     gj = db.session.execute(
         text("SELECT ST_AsGeoJSON(ST_Difference(ST_GeomFromGeoJSON(:a), ST_GeomFromGeoJSON(:b)))"),
-        {"a": orjson.dumps(HELD).decode(), "b": orjson.dumps(notch).decode()},
+        {"a": jsonutil.dumps(HELD).decode(), "b": jsonutil.dumps(notch).decode()},
     ).scalar()
-    return orjson.loads(gj)
+    return jsonutil.loads(gj)
 
 
 def changes() -> list[FrontlineChange]:

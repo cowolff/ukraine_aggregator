@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import re
 
-import orjson
 from sqlalchemy import text
 
+from app import jsonutil
 from app.config import settings
 from app.extensions import db
 
@@ -94,7 +94,7 @@ def active_blackout_count() -> int:
 def geojson_loads(raw: str | bytes | None):
     if raw is None:
         return None
-    return orjson.loads(raw)
+    return jsonutil.loads(raw)
 
 
 EMPTY_MULTIPOLYGON = {"type": "MultiPolygon", "coordinates": []}

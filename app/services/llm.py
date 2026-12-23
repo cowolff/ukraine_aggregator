@@ -9,7 +9,6 @@ import time
 from typing import Any
 
 import httpx
-import orjson
 from celery.exceptions import SoftTimeLimitExceeded
 from tenacity import (
     retry,
@@ -19,6 +18,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from app import jsonutil
 from app.config import RELEVANCE_PATTERNS, settings
 from app.extensions import log
 from app.services.cache import bump_stat
@@ -254,7 +254,7 @@ def fit_batch(items: list[dict], system_prompt: str | None = None) -> list[dict]
     fitted: list[dict] = []
     used = 0
     for item in items:
-        cost = estimate_tokens(orjson.dumps(item).decode())
+        cost = estimate_tokens(jsonutil.dumps(item).decode())
         if fitted and used + cost > budget:
             break
         if not fitted and cost > budget:
@@ -262,7 +262,7 @@ def fit_batch(items: list[dict], system_prompt: str | None = None) -> list[dict]
             overshoot = cost - budget
             keep = max(200, len(item.get("body") or "") - int(overshoot * CHARS_PER_TOKEN) - 200)
             item = {**item, "body": (item.get("body") or "")[:keep] + " …"}
-            cost = estimate_tokens(orjson.dumps(item).decode())
+            cost = estimate_tokens(jsonutil.dumps(item).decode())
         fitted.append(item)
         used += cost
     return fitted
@@ -317,7 +317,7 @@ def _run_batch(system_prompt: str, items: list[dict]) -> dict[int, dict]:
         return _indexed_results(chat_json(
             [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": orjson.dumps(items).decode()},
+                {"role": "user", "content": jsonutil.dumps(items).decode()},
             ]
         ))
     except LLMTruncated:
@@ -384,7 +384,7 @@ def _post(payload: dict) -> dict:
     url = f"{base}/chat/completions"
     started = time.monotonic()
     with _client() as client:
-        resp = client.post(url, content=orjson.dumps(payload))
+        resp = client.post(url, content=jsonutil.dumps(payload))
     bump_stat("llm_latency_ms_total", int((time.monotonic() - started) * 1000))
     if resp.status_code == 429:
         bump_stat("llm_rate_limited")
@@ -505,15 +505,15 @@ def parse_json_loose(content: str) -> dict:
     if text_body.startswith("```"):
         text_body = re.sub(r"^```(?:json)?|```$", "", text_body, flags=re.MULTILINE).strip()
     try:
-        return orjson.loads(text_body)
-    except orjson.JSONDecodeError:
+        return jsonutil.loads(text_body)
+    except jsonutil.JSONDecodeError:
         pass
     match = _JSON_BLOCK.search(text_body)
     if not match:
         raise LLMError(f"no JSON object in completion: {text_body[:200]}")
     try:
-        return orjson.loads(match.group(0))
-    except orjson.JSONDecodeError as exc:
+        return jsonutil.loads(match.group(0))
+    except jsonutil.JSONDecodeError as exc:
         raise LLMError(f"unparseable JSON: {text_body[:200]}") from exc
 
 
@@ -521,7 +521,7 @@ def build_messages(items: list[dict]) -> list[dict]:
     """items: [{idx, source_name, published_at, title, body}]"""
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": orjson.dumps(items).decode()},
+        {"role": "user", "content": jsonutil.dumps(items).decode()},
     ]
 
 

@@ -23,7 +23,7 @@ def area_at(instant: dt.datetime | None) -> float:
     return float(
         db.session.execute(
             text("SELECT ST_Area(ST_GeomFromGeoJSON(:g)::geography)/1e6"),
-            {"g": __import__("orjson").dumps(geometry).decode()},
+            {"g": __import__("app.jsonutil", fromlist=["dumps"]).dumps(geometry).decode()},
         ).scalar()
     )
 

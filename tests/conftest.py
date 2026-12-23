@@ -270,12 +270,12 @@ def make_snapshot(db_session):
 @pytest.fixture
 def gazetteer(db_session):
     """Load the offline gazetteer fixture."""
-    import orjson
+    from app import jsonutil
     from sqlalchemy import text
 
     from app.services.geocode import name_search_value
 
-    places = orjson.loads((FIXTURES / "gazetteer_fixture.json").read_bytes())
+    places = jsonutil.loads((FIXTURES / "gazetteer_fixture.json").read_bytes())
     ids = {}
     for place in places:
         row = db_session.execute(

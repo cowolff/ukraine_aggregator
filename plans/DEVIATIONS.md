@@ -772,3 +772,25 @@ open. The static HTML ships `aria-expanded="false"` + `hidden` so the default ca
 flashes open before the script runs; the stored state is applied in `buildFilters()`. The
 stored choice wins over viewport width — someone who opens the rail on a narrow window gets it
 back open there too.
+
+## 40. JSON through the standard library instead of orjson
+
+**Spec (§3, §15):** orjson for serialisation; "all responses `orjson`".
+
+**Reality:** every orjson release from 3.10.6 to the newest, 3.13.0, has memory-safety bugs that
+upstream has not fixed (December 2026). `dumps()` can write past its output buffer when
+serialising nested arrays, or lists of strings followed by numbers (CVE-2026-120506,
+CVE-2026-111186). `loads()` can mix up object keys on a hash collision, and has a use-after-free
+on released memoryviews (CVE-2026-111182, CVE-2026-111189). All of these are reachable here: the
+API serialises scraped feed text, and the adapters and the LLM client parse upstream responses.
+
+**What the code does:** `app/jsonutil.py` wraps the standard-library `json` module and keeps the
+behaviour the code relied on from orjson. Output is compact UTF-8 bytes. Datetimes, dates and
+UUIDs are written as before, NaN is written as `null`, and the API cache still accepts non-string
+dict keys. Input orjson rejected is still rejected: invalid UTF-8, lone surrogates and
+NaN/Infinity literals. The §15 contracts are unchanged. Checked against orjson on live data
+(2026-12-23): every API response and every adapter fixture came out byte-for-byte identical, so
+ETags and the ISW content hash hold. The only formatting difference is the exponent of very
+small floats (`1e-07` instead of `1e-7`), which is the same value. The standard-library encoder
+took up to 11 ms on the largest response (orjson took 1 ms), and it only runs on a Redis cache
+miss. Return to orjson once a fixed release exists.

@@ -28,13 +28,11 @@ import time
 import zipfile
 from pathlib import Path
 
-import orjson
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sqlalchemy import text
 
-from app import create_app
+from app import create_app, jsonutil
 from app.extensions import db
 from app.services.geocode import canonical_oblast, name_search_value, normalize
 
@@ -236,7 +234,7 @@ def overpass(iso: str, *, force: bool = False) -> dict:
     OVERPASS_CACHE.mkdir(parents=True, exist_ok=True)
     cache_file = OVERPASS_CACHE / f"{iso}.json"
     if cache_file.exists() and not force:
-        return orjson.loads(cache_file.read_bytes())
+        return jsonutil.loads(cache_file.read_bytes())
 
     import httpx
 
@@ -419,7 +417,7 @@ def main() -> int:
         if not FIXTURE.exists():
             print(f"error: fixture {FIXTURE} missing", file=sys.stderr)
             return 1
-        places = orjson.loads(FIXTURE.read_bytes())
+        places = jsonutil.loads(FIXTURE.read_bytes())
         print(f"fixture: {len(places)} places")
     elif args.source == "geonames":
         places = geonames_places(force=args.force_download)

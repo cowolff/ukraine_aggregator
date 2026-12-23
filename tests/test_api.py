@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import datetime as dt
 
-import orjson
 from sqlalchemy import text
 
+from app import jsonutil
 from app.extensions import db
 from app.services.frontline import build, store_upstream
 
@@ -616,7 +616,7 @@ class TestNotificationsAndHealth:
         assert payload["redis"] == "ok"
         assert "pending_llm" in payload and "degraded_sources" in payload
         # No secrets may leak through an unauthenticated endpoint.
-        blob = orjson.dumps(payload).decode().lower()
+        blob = jsonutil.dumps(payload).decode().lower()
         assert "api_key" not in blob and "password" not in blob
 
     def test_index_is_served(self, client):

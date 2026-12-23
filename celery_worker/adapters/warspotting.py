@@ -7,8 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-import orjson
-
+from app import jsonutil
 from celery_worker.adapters.http import FetchError, fetch
 
 BASE = "https://ukr.warspotting.net/api"
@@ -19,8 +18,8 @@ BACKFILL_DAYS = 7
 
 def _parse(payload: bytes) -> list[dict]:
     try:
-        data = orjson.loads(payload)
-    except orjson.JSONDecodeError as exc:
+        data = jsonutil.loads(payload)
+    except jsonutil.JSONDecodeError as exc:
         raise FetchError(f"warspotting: unparseable JSON ({exc})") from exc
     losses = data.get("losses")
     if not isinstance(losses, list):

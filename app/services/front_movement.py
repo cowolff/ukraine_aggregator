@@ -21,9 +21,9 @@ from __future__ import annotations
 import datetime as dt
 import math
 
-import orjson
 from sqlalchemy import select, text
 
+from app import jsonutil
 from app.config import settings
 from app.extensions import db, log
 from app.models import UpstreamGeometry
@@ -134,7 +134,7 @@ def _diff(provider: str, version, previous) -> int:
         ),
         {
             "id": version.id,
-            "changes": orjson.dumps({
+            "changes": jsonutil.dumps({
                 "against": previous.id if previous is not None else None,
                 "patches": stored,
                 "computed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -236,7 +236,7 @@ def movement_layer(until: dt.datetime | None = None, provider: str = MOVE_PROVID
             })
         features.append({
             "type": "Feature",
-            "geometry": orjson.loads(r["outline"]),
+            "geometry": jsonutil.loads(r["outline"]),
             "properties": {"kind": "outline", **props},
         })
     return {

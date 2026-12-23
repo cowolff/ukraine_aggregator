@@ -26,8 +26,7 @@ import collections
 import datetime as dt
 import re
 
-import orjson
-
+from app import jsonutil
 from celery_worker.adapters.http import FetchError, fetch
 
 BASE = "https://deepstatemap.live/api"
@@ -109,8 +108,8 @@ def fetch_last() -> tuple[str | None, dict, dict]:
     """Returns (snapshot_id, {'occupied': [...], 'grey': [...]}, meta)."""
     result = fetch(LAST_URL)
     try:
-        payload = orjson.loads(result.body)
-    except orjson.JSONDecodeError as exc:
+        payload = jsonutil.loads(result.body)
+    except jsonutil.JSONDecodeError as exc:
         raise FetchError(f"deepstate: unparseable JSON ({exc})") from exc
 
     snapshot_id = payload.get("id")
@@ -146,7 +145,7 @@ def history_index() -> list[dict]:
     The ``datetime`` field is a display string with no year ("23.08 o 20:29"), so ``createdAt`` is
     the only usable instant. Records without one are dropped rather than guessed at.
     """
-    records = orjson.loads(fetch(PUBLIC_URL).body)
+    records = jsonutil.loads(fetch(PUBLIC_URL).body)
     if not isinstance(records, list):
         return []
 
@@ -177,8 +176,8 @@ def fetch_snapshot(snapshot_id: int | str) -> dict:
     """Classified polygons for one historical snapshot (same shape as ``fetch_last``)."""
     result = fetch(HISTORY_URL.format(id=snapshot_id))
     try:
-        payload = orjson.loads(result.body)
-    except orjson.JSONDecodeError as exc:
+        payload = jsonutil.loads(result.body)
+    except jsonutil.JSONDecodeError as exc:
         raise FetchError(f"deepstate: snapshot {snapshot_id} unparseable ({exc})") from exc
     # Historical snapshots are a bare FeatureCollection; /history/last wraps it under "map".
     collection = payload.get("map") if isinstance(payload, dict) and "map" in payload else payload

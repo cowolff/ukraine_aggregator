@@ -46,9 +46,9 @@ class TestBatchSplitting:
         sizes = []
 
         def chat_json(messages, **_kw):
-            import orjson
+            from app import jsonutil
 
-            items = orjson.loads(messages[1]["content"])
+            items = jsonutil.loads(messages[1]["content"])
             sizes.append(len(items))
             if len(items) > max_items:
                 raise llm.LLMTruncated("cut off")

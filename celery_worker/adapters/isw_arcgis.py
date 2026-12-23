@@ -15,8 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 
-import orjson
-
+from app import jsonutil
 from celery_worker.adapters.http import FetchError, fetch
 
 ORG_ID = "SaBe5HMtmnbqSWlu"
@@ -49,7 +48,7 @@ def _query_url(service: str, layer: int, *, fields="*", geometry=True, fmt="geoj
 
 
 def list_services() -> list[str]:
-    payload = orjson.loads(fetch(f"{BASE}?f=json").body)
+    payload = jsonutil.loads(fetch(f"{BASE}?f=json").body)
     return [s.get("name", "") for s in payload.get("services", []) if s.get("name")]
 
 
@@ -68,7 +67,7 @@ def resolve_service(preferred: str = DEFAULT_SERVICE) -> str:
 def current_editdate(service: str = DEFAULT_SERVICE, layer: int = DEFAULT_LAYER) -> int | None:
     """Cheap change detection: fetch EditDate only, no geometry (PLAN §8.2)."""
     url = _query_url(service, layer, fields="EditDate", geometry=False, fmt="json")
-    payload = orjson.loads(fetch(url).body)
+    payload = jsonutil.loads(fetch(url).body)
     if payload.get("error"):
         raise FetchError(f"isw: {payload['error'].get('message', 'query error')}")
     dates = [
@@ -97,7 +96,7 @@ def fetch_control(service: str | None = None, layer: int = DEFAULT_LAYER):
         service = resolve_service()
         edit_date = current_editdate(service, layer)
 
-    payload = orjson.loads(fetch(_query_url(service, layer)).body)
+    payload = jsonutil.loads(fetch(_query_url(service, layer)).body)
     if payload.get("error"):
         raise FetchError(f"isw: {payload['error'].get('message', 'query error')}")
     geometries = polygon_geometries(payload)
@@ -117,7 +116,7 @@ def _sharing_json(path: str, **params: str) -> dict:
     from urllib.parse import urlencode
 
     query = urlencode({**params, "f": "json"})
-    payload = orjson.loads(fetch(f"{SHARING}/{path}?{query}").body)
+    payload = jsonutil.loads(fetch(f"{SHARING}/{path}?{query}").body)
     if isinstance(payload, dict) and payload.get("error"):
         raise FetchError(f"isw: {payload['error'].get('message', 'arcgis error')}")
     return payload
@@ -196,7 +195,7 @@ def _layer_features(webmap: dict, title: str) -> list[dict]:
 def content_hash(features: list[dict]) -> str:
     """A web map re-saved with unchanged polygons is not a new version of the assessment."""
     rings = [f.get("geometry", {}).get("rings") for f in features]
-    return hashlib.sha256(orjson.dumps(rings)).hexdigest()[:16]
+    return hashlib.sha256(jsonutil.dumps(rings)).hexdigest()[:16]
 
 
 def fetch_webmap(item: dict) -> dict:
@@ -206,7 +205,7 @@ def fetch_webmap(item: dict) -> dict:
     "meta"}. valid_at is the item's modification time — when ISW published this state; pub_date
     is ISW's own as-of date for the assessment.
     """
-    webmap = orjson.loads(fetch(f"{SHARING}/content/items/{item['id']}/data?f=json").body)
+    webmap = jsonutil.loads(fetch(f"{SHARING}/content/items/{item['id']}/data?f=json").body)
     control = _layer_features(webmap, CONTROL_LAYER_TITLE)
     geometries = [g for g in (esri_polygon_to_geojson(f.get("geometry")) for f in control) if g]
     if not geometries:

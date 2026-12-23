@@ -8,8 +8,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-import orjson
-
+from app import jsonutil
 from app.extensions import log, redis_client
 
 DIRTY_KEY = "frontline:dirty"
@@ -65,7 +64,7 @@ def invalidate(prefix: str) -> int:
 
 
 def dumps(obj: Any) -> bytes:
-    return orjson.dumps(obj, option=orjson.OPT_NON_STR_KEYS)
+    return jsonutil.dumps(obj, non_str_keys=True)
 
 
 def mark_frontline_dirty() -> None:

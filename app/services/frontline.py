@@ -51,9 +51,9 @@ def store_upstream(
     ``ST_MakeValid`` + ``ST_CollectionExtract`` strip the self-intersections and stray
     lines/points that both upstreams occasionally publish.
     """
-    import orjson
+    from app import jsonutil
 
-    features = [orjson.dumps(g).decode() for g in geojson_geoms if g]
+    features = [jsonutil.dumps(g).decode() for g in geojson_geoms if g]
     if not features:
         raise ValueError(f"{provider}: no polygon geometries to store")
 
@@ -315,7 +315,7 @@ def build(force: bool = False, at: dt.datetime | None = None) -> dict:
 
 def _simplified(wkb: bytes) -> dict:
     """GeoJSON at the three zoom tiers (PLAN §14.4)."""
-    import orjson
+    from app import jsonutil
 
     out = {}
     for tier, tolerance in settings.snapshot_simplify_tolerances.items():
@@ -326,7 +326,7 @@ def _simplified(wkb: bytes) -> dict:
             ),
             {"wkb": bytes(wkb), "tol": float(tolerance)},
         ).first()
-        out[tier] = orjson.loads(row.gj) if row and row.gj else EMPTY_MULTIPOLYGON
+        out[tier] = jsonutil.loads(row.gj) if row and row.gj else EMPTY_MULTIPOLYGON
     return out
 
 

@@ -1,4 +1,4 @@
-"""Public read-only API (PLAN §15). Every response is orjson, ETagged and Redis-cached."""
+"""Public read-only API (PLAN §15). Every response is compact JSON (app/jsonutil.py), ETagged and Redis-cached."""
 from __future__ import annotations
 
 from flask import Blueprint, Response, request
